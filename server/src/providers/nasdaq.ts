@@ -239,3 +239,33 @@ export async function earningsSurprise(symbol: string): Promise<EarningsSurprise
 }
 
 
+
+/** Offset of America/New_York from UTC at the given instant, in ms (e.g. -5h in winter). */
+function nyOffsetMs(utcMs: number): number {
+  const name = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", timeZoneName: "shortOffset" })
+    .formatToParts(new Date(utcMs))
+    .find((p) => p.type === "timeZoneName")?.value ?? "GMT-5";
+  const m = /GMT([+-]\d+)(?::(\d+))?/.exec(name);
+  const h = m ? Number(m[1]) : -5;
+  const min = m?.[2] ? Number(m[2]) * Math.sign(h) : 0;
+  return (h * 60 + min) * 60_000;
+}
+
+/**
+ * Most recent session's 1-minute prices (regular hours only). Nasdaq's `x` is
+ * New York wall-clock time encoded as if it were UTC, so it is shifted back to
+ * a real UTC instant here to line up with every other provider.
+ */
+export async function intraday(symbol: string): Promise<Array<{ time: number; price: number }>> {
+  const assetclass = await resolveAssetClass(symbol);
+  const data = await nfetch(`https://api.nasdaq.com/api/quote/${encodeURIComponent(symbol)}/chart?assetclass=${assetclass}`);
+  const out: Array<{ time: number; price: number }> = [];
+  for (const p of (data.chart ?? []) as any[]) {
+    if (typeof p?.x !== "number" || typeof p?.y !== "number") continue;
+    const wallMin = Math.floor(p.x / 60_000) % 1440; // minutes since NY midnight
+    if (wallMin < 570 || wallMin >= 960) continue; // keep 9:30–16:00 ET
+    const utcMs = p.x - nyOffsetMs(p.x);
+    out.push({ time: Math.round(utcMs / 1000), price: p.y });
+  }
+  return out;
+}

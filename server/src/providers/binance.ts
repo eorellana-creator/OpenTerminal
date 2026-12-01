@@ -90,6 +90,11 @@ const RANGE_TO_KLINE: Record<string, { interval: string; limit: number }> = {
 
 export async function history(symbol: string, rangeKey: string): Promise<Candle[]> {
   const { interval, limit } = RANGE_TO_KLINE[rangeKey] ?? RANGE_TO_KLINE["6M"];
+  return klines(symbol, interval, limit);
+}
+
+/** Raw klines for any Binance interval (1m, 5m, 1h, 4h, 1d, 1w, ...); Binance caps `limit` at 1000. */
+export async function klines(symbol: string, interval: string, limit = 1000): Promise<Candle[]> {
   const pair = symbol.toUpperCase() + "USDT";
   const res = await fetch(
     `https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(pair)}&interval=${interval}&limit=${limit}`

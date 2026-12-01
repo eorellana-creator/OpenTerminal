@@ -104,3 +104,35 @@ export function bollinger(candles: Candle[], period = 20, mult = 2): { upper: Po
   }
   return { upper, middle, lower };
 }
+
+/** Simple moving average over an already-computed point series. */
+function smaPoints(points: Point[], period: number): Point[] {
+  const out: Point[] = [];
+  let sum = 0;
+  for (let i = 0; i < points.length; i++) {
+    sum += points[i].value;
+    if (i >= period) sum -= points[i - period].value;
+    if (i >= period - 1) out.push({ time: points[i].time, value: sum / period });
+  }
+  return out;
+}
+
+/**
+ * Stochastic oscillator: raw %K = where the close sits in the last `kPeriod`
+ * bars' high-low range (0–100), smoothed by `kSmooth`; %D = SMA of %K.
+ */
+export function stochastic(candles: Candle[], kPeriod = 14, kSmooth = 3, dPeriod = 3): { k: Point[]; d: Point[] } {
+  const raw: Point[] = [];
+  for (let i = kPeriod - 1; i < candles.length; i++) {
+    let hh = -Infinity;
+    let ll = Infinity;
+    for (let j = i - kPeriod + 1; j <= i; j++) {
+      if (candles[j].high > hh) hh = candles[j].high;
+      if (candles[j].low < ll) ll = candles[j].low;
+    }
+    const range = hh - ll;
+    raw.push({ time: candles[i].time, value: range === 0 ? 50 : ((candles[i].close - ll) / range) * 100 });
+  }
+  const k = kSmooth > 1 ? smaPoints(raw, kSmooth) : raw;
+  return { k, d: smaPoints(k, dPeriod) };
+}

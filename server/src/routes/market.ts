@@ -13,6 +13,15 @@ import * as news from "../providers/news.js";
 import * as econcalendar from "../providers/econcalendar.js";
 import * as finra from "../providers/finra.js";
 import * as secedgar from "../providers/secedgar.js";
+import {
+  INTRADAY_MINUTES,
+  aggregateByCountPerDay,
+  aggregateBySeconds,
+  aggregateWeekly,
+  isTimeframe,
+  pointsToMinuteCandles,
+  type Timeframe,
+} from "../timeframes.js";
 
 export const marketRouter = Router();
 
@@ -229,6 +238,17 @@ marketRouter.get("/quotes", async (req, res) => {
 
 marketRouter.get("/history/:symbol", async (req, res) => {
   const symbol = req.params.symbol.toUpperCase();
+  if (req.query.interval !== undefined) {
+    const tf = req.query.interval;
+    if (!isTimeframe(tf)) return res.status(400).json({ error: "Unsupported interval" });
+    try {
+      const data = await cached(`history:${symbol}:tf:${tf}`, HISTORY_TTL, () => timeframeHistory(symbol, tf));
+      if (!Array.isArray(data) || data.length === 0) throw new Error("empty history from all providers");
+      return res.json(data);
+    } catch (err) {
+      return fail(req, res, err);
+    }
+  }
   const rangeKey = String(req.query.range ?? "6M");
   try {
     const data = await cached(`history:${symbol}:${rangeKey}`, HISTORY_TTL, () =>
@@ -248,6 +268,67 @@ marketRouter.get("/history/:symbol", async (req, res) => {
     fail(req, res, err);
   }
 });
+
+// Binance names its intervals the same way except for day/week.
+const BINANCE_TF: Record<Timeframe, string> = {
+  "1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m", "1h": "1h", "4h": "4h", "1D": "1d", "1W": "1w",
+};
+
+// Yahoo's lookback limits: 1m ≈ last 7 days, other intraday ≈ 60 days, 1h ≈ 730 days.
+// It has no 4h bar, so 4h is built from 1h.
+const YAHOO_TF: Record<Timeframe, { range: string; interval: string }> = {
+  "1m": { range: "5d", interval: "1m" },
+  "5m": { range: "1mo", interval: "5m" },
+  "15m": { range: "1mo", interval: "15m" },
+  "30m": { range: "1mo", interval: "30m" },
+  "1h": { range: "6mo", interval: "1h" },
+  "4h": { range: "1y", interval: "1h" },
+  "1D": { range: "2y", interval: "1d" },
+  "1W": { range: "10y", interval: "1wk" },
+};
+
+async function yahooTimeframe(symbol: string, tf: Timeframe): Promise<yahoo.Candle[]> {
+  const { range, interval } = YAHOO_TF[tf];
+  const candles = await yahoo.history(symbol, range, interval);
+  return tf === "4h" ? aggregateByCountPerDay(candles, 4) : candles;
+}
+
+/** Candles at a fixed bar size, each asset class through its own fallback chain. */
+async function timeframeHistory(symbol: string, tf: Timeframe): Promise<yahoo.Candle[]> {
+  if (binance.CRYPTO_SYMBOLS.has(symbol)) return binance.klines(symbol, BINANCE_TF[tf], 1000);
+
+  const minutes = INTRADAY_MINUTES[tf];
+  if (isVix(symbol)) {
+    // FRED only has daily closes; intraday VIX needs Yahoo.
+    if (minutes) return yahooTimeframe("^VIX", tf);
+    const daily = await vixHistory(tf === "1W" ? "5Y" : "1Y");
+    return tf === "1W" ? aggregateWeekly(daily) : daily;
+  }
+
+  if (minutes) {
+    return withFallback([
+      ["yahoo", () => yahooTimeframe(symbol, tf)],
+      // Nasdaq: only the latest session, as 1-minute prices without volume.
+      ["nasdaq", async () => {
+        const mins = pointsToMinuteCandles(await nasdaq.intraday(symbol));
+        if (minutes === 1) return mins;
+        return minutes < 240 ? aggregateBySeconds(mins, minutes * 60) : aggregateByCountPerDay(aggregateBySeconds(mins, 3600), 4);
+      }],
+    ]);
+  }
+
+  return withFallback([
+    ["yahoo", () => yahooTimeframe(symbol, tf)],
+    ["nasdaq", async () => {
+      const daily = await nasdaq.history(symbol, tf === "1W" ? "MAX" : "1Y");
+      return tf === "1W" ? aggregateWeekly(daily) : daily;
+    }],
+    ["stooq", async () => {
+      const daily = await stooq.history(symbol);
+      return tf === "1W" ? aggregateWeekly(daily) : daily;
+    }],
+  ]);
+}
 
 function yahooRange(rangeKey: string): { range: string; interval: string } {
   const map: Record<string, { range: string; interval: string }> = {
