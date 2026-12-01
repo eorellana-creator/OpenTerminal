@@ -155,5 +155,10 @@ export function useActiveIndicators(widgetId: string): Set<string> {
 
 export function useSignalSettings(widgetId: string): SignalSettings {
   const stored = useChartIndicators((s) => s.signals?.[widgetId]);
-  return useMemo(() => ({ ...DEFAULT_SIGNALS, ...stored }), [stored]);
+  return useMemo(() => {
+    const merged = { ...DEFAULT_SIGNALS, ...stored };
+    // A missing/corrupt count would silently hide every past signal.
+    if (!Number.isFinite(merged.historyCount) || merged.historyCount < 0) merged.historyCount = DEFAULT_SIGNALS.historyCount;
+    return merged;
+  }, [stored]);
 }
