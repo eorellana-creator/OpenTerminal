@@ -6,6 +6,10 @@
  * confirmation stochastic is chosen, its %K is above %D. SELL mirrors it with
  * the overbought zone and %K below %D. An arrow is placed only on the first bar
  * a condition becomes true, and not again within `cooldown` bars.
+ *
+ * `zoneMemory` lets an oscillator count as "in zone" if it was there on any of
+ * the previous N bars — so a confirmation that arrives one bar after the
+ * extreme (when the bounce already lifted RSI out of the zone) still fires.
  */
 
 export type SignalSide = "buy" | "sell";
@@ -27,6 +31,8 @@ export type SignalConfig = {
   /** key of the stochastic whose %K/%D relation confirms the signal, or "none". */
   confirm: string;
   cooldown: number;
+  /** Bars back an oscillator may have been in its zone and still count (0 = this bar only). */
+  zoneMemory: number;
 };
 
 export type SignalReading = {
@@ -35,6 +41,8 @@ export type SignalReading = {
   value: number | null;
   d: number | null;
   inZone: boolean;
+  /** Bars ago the oscillator was last in its zone (0 = this bar), null if not within memory. */
+  zoneAgo: number | null;
 };
 
 export type Signal = {
@@ -47,12 +55,21 @@ export type Signal = {
   confirm: { key: string; ok: boolean } | null;
 };
 
-function evaluate(t: number, side: SignalSide, inputs: SignalInput[], cfg: SignalConfig) {
+function evaluate(times: number[], i: number, side: SignalSide, inputs: SignalInput[], cfg: SignalConfig) {
+  const t = times[i];
+  const memory = Math.max(0, Math.floor(cfg.zoneMemory || 0));
   const readings: SignalReading[] = inputs.map((inp) => {
     const v = inp.value.get(t) ?? null;
     const d = inp.d?.get(t) ?? null;
-    const inZone = v !== null && (side === "buy" ? v <= inp.oversold : v >= inp.overbought);
-    return { key: inp.key, label: inp.label, value: v, d, inZone };
+    let zoneAgo: number | null = null;
+    for (let back = 0; back <= memory && i - back >= 0; back++) {
+      const pv = inp.value.get(times[i - back]);
+      if (pv !== undefined && (side === "buy" ? pv <= inp.oversold : pv >= inp.overbought)) {
+        zoneAgo = back;
+        break;
+      }
+    }
+    return { key: inp.key, label: inp.label, value: v, d, inZone: zoneAgo !== null, zoneAgo };
   });
   const zoneCount = readings.filter((r) => r.inZone).length;
   const need = Math.max(1, Math.min(cfg.minInZone, inputs.length));
@@ -78,7 +95,7 @@ export function computeSignals(times: number[], inputs: SignalInput[], cfg: Sign
     let prevMet = false;
     let lastIdx = -Infinity;
     times.forEach((t, i) => {
-      const r = evaluate(t, side, inputs, cfg);
+      const r = evaluate(times, i, side, inputs, cfg);
       if (r.met && !prevMet && i - lastIdx > cfg.cooldown) {
         out.push({ time: t, side, readings: r.readings, zoneCount: r.zoneCount, need: r.need, confirm: r.confirm });
         lastIdx = i;

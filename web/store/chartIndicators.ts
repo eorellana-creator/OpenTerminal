@@ -50,6 +50,8 @@ export type SignalSettings = {
   minInZone: number;
   confirm: StochKey | "none";
   cooldown: number;
+  /** Bars back an oscillator may have been in its zone and still count (0 = same bar only). */
+  zoneMemory: number;
   /** How many past signals stay drawn (newer ones are always shown). */
   historyCount: number;
   buyColor: string;
@@ -61,6 +63,7 @@ export const DEFAULT_SIGNALS: SignalSettings = {
   minInZone: 3,
   confirm: "STOCH1",
   cooldown: 3,
+  zoneMemory: 0,
   historyCount: 2,
   buyColor: "#00e676",
   sellColor: "#ff1744",
@@ -159,6 +162,7 @@ export function useSignalSettings(widgetId: string): SignalSettings {
     const merged = { ...DEFAULT_SIGNALS, ...stored };
     // A missing/corrupt count would silently hide every past signal.
     if (!Number.isFinite(merged.historyCount) || merged.historyCount < 0) merged.historyCount = DEFAULT_SIGNALS.historyCount;
+    if (!Number.isFinite(merged.zoneMemory) || merged.zoneMemory < 0) merged.zoneMemory = DEFAULT_SIGNALS.zoneMemory;
     return merged;
   }, [stored]);
 }

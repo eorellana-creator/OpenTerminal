@@ -115,6 +115,13 @@ export function SignalSettingsPanel({ widgetId, settings, active, onClose }: {
         max={4}
         onChange={(minInZone) => update(widgetId, { minInZone })}
       />
+      <NumField
+        label="Zone memory (bars)"
+        value={settings.zoneMemory}
+        min={0}
+        max={10}
+        onChange={(zoneMemory) => update(widgetId, { zoneMemory })}
+      />
       <label className="flex items-center justify-between gap-3">
         <span className="dim">Confirm %K vs %D</span>
         <select
@@ -145,7 +152,8 @@ export function SignalSettingsPanel({ widgetId, settings, active, onClose }: {
       <ColorField label="Sell arrow" value={settings.sellColor} onChange={(sellColor) => update(widgetId, { sellColor })} />
       <p className="dim text-[10px] leading-snug">
         BUY ▲ when at least “Min. in zone” of the voting oscillators are oversold (RSI and %K at or below each
-        one&apos;s oversold level) and the confirming stochastic has %K above %D. SELL ▼ is the mirror image
+        one&apos;s oversold level — or were, within the last “Zone memory” bars) and the confirming stochastic
+        has %K above %D. SELL ▼ is the mirror image
         (overbought, %K below %D). Only the first bar of each setup is marked; of the history, only the last
         “Past signals shown” are drawn, and every new one is added as it happens. Hover an arrow for the values.
       </p>

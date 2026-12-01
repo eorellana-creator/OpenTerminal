@@ -621,7 +621,9 @@ export default function ChartWidget({ widget }: { widget: WidgetInstance }) {
                       {fmt(r.value, 1)}{r.d !== null && ` / ${fmt(r.d, 1)}`}
                     </span>{" "}
                     <span style={{ color: r.inZone ? color : "var(--text-dim)" }}>
-                      {r.inZone ? (sg.side === "buy" ? "oversold ✓" : "overbought ✓") : "—"}
+                      {r.inZone
+                        ? `${sg.side === "buy" ? "oversold" : "overbought"}${r.zoneAgo ? ` ${r.zoneAgo} bar${r.zoneAgo > 1 ? "s" : ""} ago` : ""} ✓`
+                        : "—"}
                     </span>
                   </span>
                 </div>
