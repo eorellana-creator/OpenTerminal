@@ -30,6 +30,10 @@ export const MIN_GAP_MS = Number(process.env.WELTRADE_MIN_GAP_MS ?? 6_000);
 const WATCH_MS = 30_000;
 /** Deepest history kept per symbol and bar size. */
 const MAX_BARS = 60_000;
+/** Deepest history a backtest may ask to download (5m ≈ 2.4 years, 1m ≈ 6 months). */
+const MAX_PREFETCH_BARS = 250_000;
+/** With charts open, one tick in this many goes to backtest downloads. */
+const PREFETCH_EVERY = 3;
 
 // ---- symbol catalogue ----
 
@@ -177,6 +181,8 @@ type Feed = {
   complete: boolean;
   /** Oldest bar any chart has asked for. */
   wantFrom: number;
+  /** Oldest bar a backtest asked to download (Infinity = none); kept even with no chart open. */
+  prefetchFrom: number;
   lastSeen: number;
   /** When the newest bars were last fetched (ms). */
   updatedAt: number | null;
@@ -198,7 +204,7 @@ function feedFor(symbol: string, tf: Timeframe): Feed {
     const cov = selectCoverage.get(symbol, tf) as { lo: number; hi: number; complete: number } | undefined;
     f = {
       symbol, tf, lo: cov?.lo ?? null, hi: cov?.hi ?? null, complete: !!cov?.complete,
-      wantFrom: Infinity, lastSeen: 0, updatedAt: null, refreshTo: null, refreshNewest: null, waiters: [],
+      wantFrom: Infinity, prefetchFrom: Infinity, lastSeen: 0, updatedAt: null, refreshTo: null, refreshNewest: null, waiters: [],
     };
     feeds.set(key, f);
   }
@@ -210,6 +216,9 @@ const persist = (f: Feed) => {
 };
 
 const needsHistory = (f: Feed) => !f.complete && f.lo !== null && f.lo > f.wantFrom;
+/** A backtest download still has pages to fetch (the first page, or older ones). */
+const needsPrefetch = (f: Feed) => !f.complete && f.prefetchFrom !== Infinity && (f.lo === null || f.lo > f.prefetchFrom);
+let prefetchSlot = 0;
 
 /** Fetch the newest bars, back to what is already stored (several pages after a long pause). */
 async function refresh(f: Feed, nowSec: number) {
@@ -258,6 +267,13 @@ export async function tick(now = Date.now()): Promise<void> {
   // First data for a newly opened chart comes before anything else.
   let job = watched.find((f) => f.hi === null && !f.complete);
   let run: ((f: Feed) => Promise<void>) | null = job ? (f) => refresh(f, Math.floor(now / 1000)) : null;
+  // Backtest downloads: every tick when no chart is open, else one tick in PREFETCH_EVERY,
+  // so the open charts stay almost as fresh as without them.
+  const pre = job ? undefined : [...feeds.values()].find(needsPrefetch);
+  if (pre && (watched.length === 0 || prefetchSlot++ % PREFETCH_EVERY === PREFETCH_EVERY - 1)) {
+    job = pre;
+    run = pre.lo === null ? (f) => refresh(f, Math.floor(now / 1000)) : backfill;
+  }
   if (!job) {
     // Otherwise alternate: one page of history, then one refresh of the newest bars.
     const older = watched.find(needsHistory);
@@ -323,10 +339,51 @@ export async function weltradeHistory(symbol: string, tf: Timeframe, fromSec: nu
   return selectSince.all(symbol, tf, fromSec) as Candle[];
 }
 
+/**
+ * Stored bars from `fromSec` on, read straight from the database: no request to
+ * Weltrade and no place in the scheduler, so backtests never slow the charts down.
+ */
+export function weltradeStored(symbol: string, tf: Timeframe, fromSec: number, toSec = Infinity): Candle[] {
+  const bars = selectSince.all(symbol, tf, fromSec) as Candle[];
+  return Number.isFinite(toSec) ? bars.filter((b) => b.time <= toSec) : bars;
+}
+
 /** The newest `n` stored bars, oldest first. */
 export async function weltradeTail(symbol: string, tf: Timeframe, n: number, waitMs = 45_000): Promise<Candle[]> {
   await watch(symbol, tf, null, waitMs);
   return (selectLast.all(symbol, tf, n) as Candle[]).reverse();
+}
+
+/**
+ * Ask for `symbol`'s history at `tf` back to `fromSec` to be downloaded for a
+ * backtest (idempotent: call it again to poll). Returns how far it has got.
+ */
+export function weltradePrefetch(symbol: string, tf: Timeframe, fromSec: number) {
+  const f = feedFor(symbol, tf);
+  const sec = TIMEFRAME_SECONDS[tf];
+  const floor = Math.floor(Date.now() / 1000) - MAX_PREFETCH_BARS * sec;
+  const target = Math.max(fromSec, floor);
+  f.prefetchFrom = Math.min(f.prefetchFrom, target);
+  const pending = needsPrefetch(f);
+  const now = Date.now();
+  const chartsOpen = [...feeds.values()].some((x) => now - x.lastSeen < WATCH_MS);
+  const pagesLeft = !pending ? 0 : f.lo === null ? 1 + Math.ceil((now / 1000 - target) / sec / PAGE) : Math.ceil((f.lo - target) / sec / PAGE);
+  const preQueue = [...feeds.values()].filter(needsPrefetch).length;
+  return {
+    symbol, tf,
+    /** Oldest stored bar, or null before the first page. */
+    from: f.lo,
+    target,
+    /** Weltrade has nothing older than `from`. */
+    complete: f.complete,
+    /** The request was capped at the deepest allowed history. */
+    capped: target > fromSec,
+    done: !pending,
+    pagesLeft,
+    etaSeconds: Math.ceil(pagesLeft * preQueue * (MIN_GAP_MS / 1000) * (chartsOpen ? PREFETCH_EVERY : 1)),
+    blockedUntil: blockedUntil > now ? blockedUntil : null,
+    error: lastError,
+  };
 }
 
 /** How fresh each open chart of `symbol` is, for the UI. */
@@ -348,6 +405,7 @@ export function weltradeStatus(symbol?: string) {
 export function resetWeltradeFeeds() {
   feeds.clear();
   slot = 0;
+  prefetchSlot = 0;
   blockedUntil = 0;
   lastError = null;
 }

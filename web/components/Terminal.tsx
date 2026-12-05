@@ -8,6 +8,8 @@ import CommandPalette from "./CommandPalette";
 import WeltradeWorkspace from "./WeltradeWorkspace";
 import WeltradeSidebar from "./WeltradeSidebar";
 import AggrWorkspace from "./AggrWorkspace";
+import BacktestSidebar from "./BacktestSidebar";
+import BacktestWorkspace from "./BacktestWorkspace";
 import { useTerminal } from "../store/terminal";
 import { useWorkspaces, type TabKey } from "../store/workspaces";
 
@@ -15,6 +17,7 @@ const TABS: { key: TabKey; label: string }[] = [
   { key: "markets", label: "MERCADOS" },
   { key: "weltrade", label: "WELTRADE SINTÉTICOS" },
   { key: "aggr", label: "TRADES AGREGADOS" },
+  { key: "backtest", label: "BACKTESTING" },
 ];
 
 export default function Terminal() {
@@ -68,6 +71,13 @@ export default function Terminal() {
       {tab === "aggr" ? (
         <div className="flex-1 min-h-0 overflow-hidden">
           <AggrWorkspace />
+        </div>
+      ) : tab === "backtest" ? (
+        <div className="flex flex-1 overflow-hidden">
+          <BacktestSidebar />
+          <main className="flex-1 min-w-0 overflow-hidden">
+            <BacktestWorkspace />
+          </main>
         </div>
       ) : tab === "markets" ? (
         <div className="flex flex-1 overflow-hidden">

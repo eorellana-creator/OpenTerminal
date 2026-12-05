@@ -86,6 +86,44 @@ describe("weltrade scheduler", () => {
     expect(tail.map((c) => c.time)).toEqual([NOW, NOW + BAR]);
   });
 
+  it("downloads history for a backtest with no chart open, then stops at the requested date", async () => {
+    vi.useFakeTimers({ now: NOW * 1000, toFake: ["Date"] });
+    const fetchMock = fakeFeed(NOW - 20_000 * BAR, () => NOW);
+    vi.stubGlobal("fetch", fetchMock);
+    const symbol = `GainX-${sym}`;
+    const from = NOW - 5000 * BAR;
+
+    const before = wt.weltradePrefetch(symbol, "5m", from);
+    expect(before.done).toBe(false);
+    for (let i = 0; i < 10; i++) await wt.tick();
+    // first page + 2 older pages reach `from`; nothing after that
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const after = wt.weltradePrefetch(symbol, "5m", from);
+    expect(after.done).toBe(true);
+    expect(after.from).toBeLessThanOrEqual(from);
+    expect(wt.weltradeStored(symbol, "5m", from).length).toBe(5001);
+  });
+
+  it("with a chart open, gives a backtest download one tick in three", async () => {
+    vi.useFakeTimers({ now: NOW * 1000, toFake: ["Date"] });
+    const fetchMock = fakeFeed(NOW - 50_000 * BAR, () => NOW);
+    vi.stubGlobal("fetch", fetchMock);
+    const chart = `GainX-${sym}`;
+    const backtest = `PainX-${sym}`;
+    const first = wt.weltradeTail(chart, "5m", 10);
+    await wt.tick();
+    await first;
+    wt.weltradePrefetch(backtest, "5m", NOW - 40_000 * BAR);
+    fetchMock.mockClear();
+    for (let i = 0; i < 6; i++) {
+      await wt.weltradeTail(chart, "5m", 10, 0); // the chart keeps polling
+      await wt.tick();
+    }
+    const symbols = fetchMock.mock.calls.map((c) => new URL(c[0] as string).searchParams.get("symbol"));
+    expect(symbols.filter((s) => s === backtest)).toHaveLength(2);
+    expect(symbols.filter((s) => s === chart)).toHaveLength(4);
+  });
+
   it("stops requesting for charts nobody has asked about for a while", async () => {
     vi.useFakeTimers({ now: NOW * 1000, toFake: ["Date"] });
     const fetchMock = fakeFeed(NOW - 100 * BAR, () => NOW);

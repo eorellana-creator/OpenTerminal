@@ -16,17 +16,20 @@ const TITLE: Record<OscKey, string> = {
 };
 
 /** Number input that lets you clear/retype freely and only commits values within [min, max]. */
-function NumField({ label, value, min, max, step = 1, onChange }: {
-  label: string; value: number; min: number; max: number; step?: number; onChange: (n: number) => void;
+export function NumField({ label, value, min, max, step = 1, hint, onChange }: {
+  label: string; value: number; min: number; max: number; step?: number;
+  /** Short explanation, shown when hovering the label. */
+  hint?: string;
+  onChange: (n: number) => void;
 }) {
   const [draft, setDraft] = useState(String(value));
   useEffect(() => setDraft(String(value)), [value]);
   return (
     <label className="flex items-center justify-between gap-3">
-      <span className="dim">{label}</span>
+      <span className={hint ? "dim cursor-help underline decoration-dotted underline-offset-2" : "dim"} title={hint}>{label}</span>
       <input
         type="number"
-        className="w-16 shrink-0 text-right"
+        className="w-20 shrink-0 text-right"
         min={min}
         max={max}
         step={step}

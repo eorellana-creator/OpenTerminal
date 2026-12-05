@@ -5,7 +5,7 @@ import { persist } from "zustand/middleware";
 import type { LayoutItem, WidgetInstance } from "./terminal";
 
 /** Top-level tabs: the market terminal, a board of Weltrade synthetic-index charts, and live trades aggregated across exchanges. */
-export type TabKey = "markets" | "weltrade" | "aggr";
+export type TabKey = "markets" | "weltrade" | "aggr" | "backtest";
 
 type WorkspacesState = {
   tab: TabKey;
