@@ -107,6 +107,18 @@ function release(): void {
   waiters.shift()?.();
 }
 
+/** fetch, retried a few times when the connection itself fails (not on HTTP errors). */
+async function fetchRetryingNetwork(url: string, init: RequestInit, tries = 4): Promise<Response> {
+  for (let i = 1; ; i++) {
+    try {
+      return await fetch(url, init);
+    } catch (err) {
+      if (i >= tries) throw err;
+      await new Promise((r) => setTimeout(r, 200 * i));
+    }
+  }
+}
+
 async function yfetch(url: string, withCrumb = false): Promise<any> {
   if (Date.now() < cooldownUntil) {
     throw new Error("yahoo rate-limited (cooling down)");
@@ -120,7 +132,7 @@ async function yfetch(url: string, withCrumb = false): Promise<any> {
       headers.Cookie = s.cookie;
       full += (url.includes("?") ? "&" : "?") + "crumb=" + encodeURIComponent(s.crumb);
     }
-    const res = await fetch(full, { headers });
+    const res = await fetchRetryingNetwork(full, { headers });
     if (!res.ok) {
       if (res.status === 429) {
         consecutive429s++;

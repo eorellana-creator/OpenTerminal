@@ -18,15 +18,23 @@ import {
   aggregateByCountPerDay,
   aggregateBySeconds,
   aggregateWeekly,
+  MAX_RANGE_BARS,
+  TIMEFRAME_SECONDS,
+  isRangeKey,
   isTimeframe,
   pointsToMinuteCandles,
+  rangeStart,
+  trimToRange,
   type Timeframe,
 } from "../timeframes.js";
 
 export const marketRouter = Router();
 
 const QUOTE_TTL = 1_000;
-const HISTORY_TTL = 20_000;
+// Shorter than the chart's 5 s poll, so every poll can see a fresh last candle.
+const HISTORY_TTL = 4_000;
+// Range + bar size requests: deep history that only gets older; the live tail comes from HISTORY_TTL requests.
+const RANGE_HISTORY_TTL = 60_000;
 const NEWS_TTL = 60_000;
 
 function fail(req: any, res: any, err: unknown) {
@@ -86,6 +94,7 @@ const VIX_RANGE_N: Record<string, number> = {
   "1D": 5,
   "5D": 5,
   "1M": 22,
+  "2M": 43,
   "6M": 130,
   YTD: 200,
   "1Y": 252,
@@ -241,8 +250,15 @@ marketRouter.get("/history/:symbol", async (req, res) => {
   if (req.query.interval !== undefined) {
     const tf = req.query.interval;
     if (!isTimeframe(tf)) return res.status(400).json({ error: "Unsupported interval" });
+    const range = req.query.range;
+    if (range !== undefined && !isRangeKey(range)) return res.status(400).json({ error: "Unsupported range" });
     try {
-      const data = await cached(`history:${symbol}:tf:${tf}`, HISTORY_TTL, () => timeframeHistory(symbol, tf));
+      // With a range: the whole span at this bar size. It is large (6M of 5m ≈ 52k
+      // bars) and the chart keeps its newest bars live with the plain interval
+      // request, so it is cached much longer.
+      const data = range
+        ? await cached(`history:${symbol}:tf:${tf}:${range}`, RANGE_HISTORY_TTL, () => rangedTimeframeHistory(symbol, tf, range))
+        : await cached(`history:${symbol}:tf:${tf}`, HISTORY_TTL, () => timeframeHistory(symbol, tf));
       if (!Array.isArray(data) || data.length === 0) throw new Error("empty history from all providers");
       return res.json(data);
     } catch (err) {
@@ -293,6 +309,19 @@ async function yahooTimeframe(symbol: string, tf: Timeframe): Promise<yahoo.Cand
   return tf === "4h" ? aggregateByCountPerDay(candles, 4) : candles;
 }
 
+/** Candles at a fixed bar size covering a whole range (crypto: as deep as Binance goes, up to MAX_RANGE_BARS). */
+async function rangedTimeframeHistory(symbol: string, tf: Timeframe, rangeKey: string): Promise<yahoo.Candle[]> {
+  if (binance.CRYPTO_SYMBOLS.has(symbol)) {
+    const now = Math.floor(Date.now() / 1000);
+    const bar = TIMEFRAME_SECONDS[tf];
+    const start = Math.max(rangeStart(rangeKey, now) ?? 0, now - MAX_RANGE_BARS * bar);
+    return binance.klinesSince(symbol, BINANCE_TF[tf], bar, start);
+  }
+  // Stocks: intraday bars only go back as far as the provider keeps them
+  // (Yahoo: ~1 month at 5m), so a long range shows what exists.
+  return trimToRange(await timeframeHistory(symbol, tf), rangeKey);
+}
+
 /** Candles at a fixed bar size, each asset class through its own fallback chain. */
 async function timeframeHistory(symbol: string, tf: Timeframe): Promise<yahoo.Candle[]> {
   if (binance.CRYPTO_SYMBOLS.has(symbol)) return binance.klines(symbol, BINANCE_TF[tf], 1000);
@@ -335,6 +364,7 @@ function yahooRange(rangeKey: string): { range: string; interval: string } {
     "1D": { range: "1d", interval: "5m" },
     "5D": { range: "5d", interval: "15m" },
     "1M": { range: "1mo", interval: "1h" },
+    "2M": { range: "3mo", interval: "1d" },
     "6M": { range: "6mo", interval: "1d" },
     YTD: { range: "ytd", interval: "1d" },
     "1Y": { range: "1y", interval: "1d" },
@@ -485,8 +515,13 @@ const INDEX_PROXIES: Record<string, string> = {
   SPY: "S&P 500 (SPY)",
   DIA: "Dow Jones (DIA)",
   QQQ: "Nasdaq 100 (QQQ)",
+  // E-mini Nasdaq-100 futures (CME): trade ~23 h a day, Sunday to Friday, so they
+  // show where the Nasdaq is heading while the stock market is closed.
+  "NQ=F": "Nasdaq NQ (futures)",
   IWM: "Russell 2000 (IWM)",
   GLD: "Gold (GLD)",
+  // Gold-backed token on Binance: tracks spot gold 24/7 with full intraday history.
+  PAXG: "Gold spot (PAXG)",
   USO: "WTI Crude (USO)",
   TLT: "20Y+ Treasury (TLT)",
   UUP: "Dollar Index (UUP)",

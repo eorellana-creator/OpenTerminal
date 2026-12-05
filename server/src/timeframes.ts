@@ -82,3 +82,47 @@ export function pointsToMinuteCandles(points: Array<{ time: number; price: numbe
     };
   });
 }
+
+/** Length of one bar in seconds, for every timeframe. */
+export const TIMEFRAME_SECONDS: Record<Timeframe, number> = {
+  "1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14_400, "1D": 86_400, "1W": 604_800,
+};
+
+/** Most bars a range+interval request returns: deep enough for 6M of 5m bars (~52k), bounded for 1m on long ranges. */
+export const MAX_RANGE_BARS = 60_000;
+
+/** Range keys the chart offers, and how far back each one reaches from `now` (seconds). `null` = all history. */
+export function rangeStart(rangeKey: string, now: number): number | null {
+  const DAY = 86_400;
+  switch (rangeKey) {
+    case "1D": return now - DAY;
+    case "5D": return now - 5 * DAY;
+    case "1M": return now - 30 * DAY;
+    case "2M": return now - 61 * DAY;
+    case "6M": return now - 182 * DAY;
+    case "1Y": return now - 365 * DAY;
+    case "5Y": return now - 5 * 365 * DAY;
+    case "YTD": return Date.UTC(new Date(now * 1000).getUTCFullYear(), 0, 1) / 1000;
+    case "MAX": return null;
+    default: return null;
+  }
+}
+
+export const RANGE_KEYS = ["1D", "5D", "1M", "2M", "6M", "YTD", "1Y", "5Y", "MAX"] as const;
+export function isRangeKey(v: unknown): v is (typeof RANGE_KEYS)[number] {
+  return typeof v === "string" && (RANGE_KEYS as readonly string[]).includes(v);
+}
+
+/**
+ * Keep only the candles inside the range, measured back from the newest candle
+ * (so a closed market still shows its last sessions). Never returns fewer than
+ * two candles when the input has them.
+ */
+export function trimToRange(candles: Candle[], rangeKey: string): Candle[] {
+  if (candles.length === 0) return candles;
+  const start = rangeStart(rangeKey, candles[candles.length - 1].time);
+  if (start === null) return candles;
+  const i = candles.findIndex((c) => c.time >= start);
+  const from = i === -1 ? candles.length : i;
+  return candles.slice(Math.min(from, Math.max(0, candles.length - 2)));
+}

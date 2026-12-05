@@ -40,6 +40,26 @@ export const DEFAULT_OSC: OscSettings = {
 
 export const DEFAULT_ACTIVE = ["SMA20"];
 
+/** Bollinger Bands: drawn over the price, so they have no pane. */
+export type BollSettings = {
+  period: number;
+  /** Band width in standard deviations (decimals allowed, e.g. 2.5). */
+  stdDev: number;
+  upperColor: string;
+  middleColor: string;
+  lowerColor: string;
+  showMiddle: boolean;
+};
+
+export const DEFAULT_BOLL: BollSettings = {
+  period: 20,
+  stdDev: 2,
+  upperColor: "#c77700",
+  middleColor: "#ff9900",
+  lowerColor: "#c77700",
+  showMiddle: true,
+};
+
 /** Oscillators that can vote in buy/sell signals (bounded 0–100 ones). */
 export const SIGNAL_SOURCES = ["RSI", "STOCH1", "STOCH2", "STOCH3"] as const;
 export type SignalSource = (typeof SIGNAL_SOURCES)[number];
@@ -76,6 +96,9 @@ type State = {
   /** Indicator buttons switched on, per chart widget. */
   active: Record<string, string[]>;
   signals: Record<string, Partial<SignalSettings>>;
+  boll: Record<string, Partial<BollSettings>>;
+  updateBoll: (widgetId: string, patch: Partial<BollSettings>) => void;
+  resetBoll: (widgetId: string) => void;
   updateSignals: (widgetId: string, patch: Partial<SignalSettings>) => void;
   resetSignals: (widgetId: string) => void;
   update: <K extends OscKey>(widgetId: string, key: K, patch: Partial<OscSettings[K]>) => void;
@@ -89,6 +112,15 @@ export const useChartIndicators = create<State>()(
       byWidget: {},
       active: {},
       signals: {},
+      boll: {},
+      updateBoll: (widgetId, patch) =>
+        set((st) => ({ boll: { ...st.boll, [widgetId]: { ...st.boll?.[widgetId], ...patch } } })),
+      resetBoll: (widgetId) =>
+        set((st) => {
+          const next = { ...st.boll };
+          delete next[widgetId];
+          return { boll: next };
+        }),
       updateSignals: (widgetId, patch) =>
         set((st) => ({ signals: { ...st.signals, [widgetId]: { ...st.signals[widgetId], ...patch } } })),
       resetSignals: (widgetId) =>
@@ -154,6 +186,12 @@ export function useOscSettings(widgetId: string): OscSettings {
 export function useActiveIndicators(widgetId: string): Set<string> {
   const stored = useChartIndicators((s) => s.active[widgetId]);
   return useMemo(() => new Set(stored ?? DEFAULT_ACTIVE), [stored]);
+}
+
+/** A chart widget's Bollinger Bands settings, with defaults for anything never changed. */
+export function useBollSettings(widgetId: string): BollSettings {
+  const stored = useChartIndicators((s) => s.boll?.[widgetId]);
+  return useMemo(() => ({ ...DEFAULT_BOLL, ...stored }), [stored]);
 }
 
 export function useSignalSettings(widgetId: string): SignalSettings {

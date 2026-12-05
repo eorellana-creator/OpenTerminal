@@ -3,6 +3,12 @@ import cors from "cors";
 import { marketRouter } from "./routes/market.js";
 import { portfolioRouter } from "./routes/portfolio.js";
 import { aiRouter } from "./routes/ai.js";
+import { weltradeRouter } from "./routes/weltrade.js";
+import { orderflowRouter } from "./routes/orderflow.js";
+import { aggrRouter } from "./routes/aggr.js";
+import { startWeltradeFeed } from "./providers/weltrade.js";
+import { startTradeFeeds } from "./providers/flow/trades.js";
+import { startDepthFeeds } from "./providers/flow/depth.js";
 import { allStats } from "./providers/registry.js";
 import { requireApiKey } from "./auth.js";
 import { rateLimit } from "./rateLimit.js";
@@ -34,6 +40,15 @@ app.use(express.json());
 // caller could otherwise repeat the multi-provider fan-out in market.ts (up to
 // hundreds of outbound calls per request — see getQuotes) fast enough to get
 // this deployment's IP rate-limited or banned by Nasdaq/Yahoo/Stooq/SEC.
+// Weltrade synthetics: charts poll these every few seconds, but they only read
+// stored bars; one scheduler (startWeltradeFeed) paces every call to Weltrade.
+app.use("/api/weltrade", rateLimit({ windowMs: 60_000, max: 600 }), weltradeRouter);
+// Binance order flow for the Footprint widget (bars + open interest), polled every few seconds.
+// Market discovery and starting history for the aggregated-trades tab (live data streams in the browser).
+app.use("/api/aggr", rateLimit({ windowMs: 60_000, max: 120 }), aggrRouter);
+// Footprint widgets poll several of these every second or two (clusters, tape,
+// book, heatmap): they read what the server already collected in memory/SQLite.
+app.use("/api/orderflow", rateLimit({ windowMs: 60_000, max: 1_500 }), orderflowRouter);
 app.use("/api", rateLimit({ windowMs: 60_000, max: 240 }), marketRouter);
 // Portfolio data and the paid AI endpoint require a shared secret; see auth.ts.
 app.use("/api/portfolios", requireApiKey, portfolioRouter);
@@ -61,3 +76,10 @@ const HOST = process.env.API_HOST ?? "127.0.0.1";
 app.listen(PORT, HOST, () => {
   console.log(`OpenTerminal API listening on http://${HOST}:${PORT}`);
 });
+// One request to Weltrade every few seconds at most (WELTRADE=off to disable).
+if (process.env.WELTRADE !== "off") startWeltradeFeed();
+// Live Binance trades and order books for the footprint (ORDERFLOW=off to disable).
+if (process.env.ORDERFLOW !== "off") {
+  startTradeFeeds();
+  startDepthFeeds();
+}

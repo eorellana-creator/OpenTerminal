@@ -7,6 +7,7 @@ import { normalizeSymbol } from "../lib/symbol";
 export type WidgetType =
   | "quote"
   | "chart"
+  | "footprint"
   | "watchlist"
   | "news"
   | "heatmap"
@@ -28,15 +29,21 @@ export type WidgetInstance = {
   linked: boolean; // follows the globally active symbol
 };
 
+/** Widgets that draw a price chart: clicking one focuses it, and symbol picks go to the focused one. */
+export const isChartLike = (type: WidgetType) => type === "chart" || type === "footprint";
+
 export type LayoutItem = { i: string; x: number; y: number; w: number; h: number };
 
 type TerminalState = {
   activeSymbol: string;
+  /** Chart that receives symbol picks (from Macro, Watchlist, search…). Other charts keep theirs. */
+  focusedChartId: string | null;
   widgets: WidgetInstance[];
   layout: LayoutItem[];
   watchlist: string[];
   commandOpen: boolean;
   setActiveSymbol: (s: string) => void;
+  focusChart: (id: string) => void;
   setCommandOpen: (open: boolean) => void;
   addWidget: (type: WidgetType, symbol?: string) => void;
   removeWidget: (id: string) => void;
@@ -67,6 +74,7 @@ const DEFAULT_LAYOUT: LayoutItem[] = [
 const SIZE_BY_TYPE: Record<WidgetType, { w: number; h: number }> = {
   quote: { w: 5, h: 6 },
   chart: { w: 7, h: 12 },
+  footprint: { w: 8, h: 14 },
   watchlist: { w: 4, h: 7 },
   news: { w: 5, h: 8 },
   heatmap: { w: 7, h: 10 },
@@ -86,23 +94,47 @@ export const useTerminal = create<TerminalState>()(
   persist(
     (set) => ({
       activeSymbol: "AAPL",
+      focusedChartId: null,
       widgets: DEFAULT_WIDGETS,
       layout: DEFAULT_LAYOUT,
       watchlist: ["AAPL", "MSFT", "NVDA", "TSLA", "AMZN", "GOOGL", "META", "SPY"],
       commandOpen: false,
       setActiveSymbol: (s) => {
         const sym = normalizeSymbol(s);
-        if (sym) set({ activeSymbol: sym });
+        if (!sym) return;
+        set((st) => {
+          // Only the focused chart (or the first one, if none is focused yet)
+          // takes the new symbol; every other chart is pinned to what it shows,
+          // so picking a symbol never changes several charts at once.
+          const charts = st.widgets.filter((w) => isChartLike(w.type));
+          if (charts.length === 0) return { activeSymbol: sym };
+          const target = charts.find((w) => w.id === st.focusedChartId) ?? charts[0];
+          const pinned = (w: WidgetInstance) => (w.linked ? st.activeSymbol : w.symbol ?? st.activeSymbol);
+          return {
+            activeSymbol: sym,
+            focusedChartId: target.id,
+            widgets: st.widgets.map((w) => {
+              if (w.id === target.id) return { ...w, symbol: sym, linked: false };
+              if (isChartLike(w.type)) return { ...w, symbol: pinned(w), linked: false };
+              return w;
+            }),
+          };
+        });
       },
+      focusChart: (id) => set({ focusedChartId: id }),
       setCommandOpen: (open) => set({ commandOpen: open }),
       addWidget: (type, symbol) =>
         set((st) => {
+          // Footprint only has Binance crypto data: start it on BTC, pinned.
+          if (type === "footprint" && !symbol) symbol = "BTC";
           const id = `w-${type}-${Date.now()}`;
           const size = SIZE_BY_TYPE[type];
           const maxY = st.layout.reduce((m, l) => Math.max(m, l.y + l.h), 0);
           return {
             widgets: [...st.widgets, { id, type, symbol, linked: !symbol }],
             layout: [...st.layout, { i: id, x: 0, y: maxY, ...size }],
+            // A newly added chart takes focus so the next symbol pick goes to it.
+            ...(isChartLike(type) ? { focusedChartId: id } : {}),
           };
         }),
       removeWidget: (id) =>

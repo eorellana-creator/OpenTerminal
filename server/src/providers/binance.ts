@@ -5,6 +5,7 @@ const NAMES: Record<string, string> = {
   BTCUSDT: "Bitcoin", ETHUSDT: "Ethereum", SOLUSDT: "Solana", BNBUSDT: "BNB",
   XRPUSDT: "XRP", ADAUSDT: "Cardano", DOGEUSDT: "Dogecoin", AVAXUSDT: "Avalanche",
   DOTUSDT: "Polkadot", LINKUSDT: "Chainlink", LTCUSDT: "Litecoin", MATICUSDT: "Polygon",
+  PAXGUSDT: "PAX Gold (gold spot)",
 };
 
 /** Plain tickers (BTC, ETH, ...) this app treats as crypto for routing quotes/history. */
@@ -81,6 +82,7 @@ const RANGE_TO_KLINE: Record<string, { interval: string; limit: number }> = {
   "1D": { interval: "5m", limit: 288 },
   "5D": { interval: "15m", limit: 480 },
   "1M": { interval: "1h", limit: 720 },
+  "2M": { interval: "1h", limit: 1000 },
   "6M": { interval: "4h", limit: 1080 },
   YTD: { interval: "1d", limit: 400 },
   "1Y": { interval: "1d", limit: 365 },
@@ -93,11 +95,54 @@ export async function history(symbol: string, rangeKey: string): Promise<Candle[
   return klines(symbol, interval, limit);
 }
 
+const PAGE = 1000;
+
+/** Retry transient network failures (e.g. one of Binance's addresses being unreachable). */
+async function withRetry<T>(fn: () => Promise<T>, tries = 4): Promise<T> {
+  for (let i = 1; ; i++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (i >= tries) throw err;
+      await new Promise((r) => setTimeout(r, 250 * i));
+    }
+  }
+}
+
+/**
+ * Every kline from `startSec` up to now, paged through Binance's 1000-bar limit.
+ * Pages are fetched a few at a time; `barSeconds` is the interval's length.
+ */
+export async function klinesSince(
+  symbol: string,
+  interval: string,
+  barSeconds: number,
+  startSec: number,
+  concurrency = 4
+): Promise<Candle[]> {
+  const now = Math.floor(Date.now() / 1000);
+  const starts: number[] = [];
+  for (let t = startSec; t <= now; t += barSeconds * PAGE) starts.push(t);
+  const pages: Candle[][] = new Array(starts.length);
+  for (let i = 0; i < starts.length; i += concurrency) {
+    const batch = starts.slice(i, i + concurrency);
+    const got = await Promise.all(batch.map((s) => withRetry(() => klines(symbol, interval, PAGE, s * 1000))));
+    got.forEach((p, j) => (pages[i + j] = p));
+  }
+  // Pages can overlap by a bar at their edges; keep each open time once.
+  const out: Candle[] = [];
+  for (const c of pages.flat()) {
+    if (out.length === 0 || c.time > out[out.length - 1].time) out.push(c);
+  }
+  return out;
+}
+
 /** Raw klines for any Binance interval (1m, 5m, 1h, 4h, 1d, 1w, ...); Binance caps `limit` at 1000. */
-export async function klines(symbol: string, interval: string, limit = 1000): Promise<Candle[]> {
+export async function klines(symbol: string, interval: string, limit = 1000, startTimeMs?: number): Promise<Candle[]> {
   const pair = symbol.toUpperCase() + "USDT";
   const res = await fetch(
-    `https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(pair)}&interval=${interval}&limit=${limit}`
+    `https://api.binance.com/api/v3/klines?symbol=${encodeURIComponent(pair)}&interval=${interval}&limit=${limit}` +
+      (startTimeMs !== undefined ? `&startTime=${startTimeMs}` : "")
   );
   if (!res.ok) throw new Error(`binance klines ${res.status}`);
   const rows: any[] = await res.json();

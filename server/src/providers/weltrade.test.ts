@@ -1,0 +1,114 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+// weltrade.ts stores bars through db.ts, which opens a real sqlite file at
+// import time: point it at a throwaway directory.
+let tmpDir: string;
+let wt: typeof import("./weltrade.js");
+
+beforeAll(async () => {
+  tmpDir = mkdtempSync(join(tmpdir(), "openterminal-weltrade-test-"));
+  process.env.DATA_DIR = tmpDir;
+  wt = await import("./weltrade.js");
+});
+
+afterAll(async () => {
+  (await import("../db.js")).db.close();
+  rmSync(tmpDir, { recursive: true, force: true });
+  delete process.env.DATA_DIR;
+});
+
+const NOW = 1_800_000_000; // seconds; a 5-minute boundary
+const BAR = 300;
+
+/** Fake history endpoint: one 5m bar every BAR seconds from `first` to `last`.
+ * Like the real one, it returns one bar fewer than `limit`. */
+function fakeFeed(first: number, last: () => number) {
+  return vi.fn(async (url: string) => {
+    const q = new URL(url).searchParams;
+    const to = Number(q.get("to"));
+    const limit = Number(q.get("limit"));
+    const data: Array<{ t: number; o: number; h: number; l: number; c: number }> = [];
+    for (let t = Math.min(to - (to % BAR), last()); t >= first && data.length < limit - 1; t -= BAR) {
+      data.unshift({ t, o: 1, h: 2, l: 0.5, c: 1.5 });
+    }
+    return new Response(JSON.stringify({ status: "success", data }));
+  });
+}
+
+let sym = 0;
+beforeEach(() => {
+  wt.resetWeltradeFeeds();
+  sym++;
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe("weltrade scheduler", () => {
+  it("serves the first page, then fills the range one request per tick, alternating with live refreshes", async () => {
+    vi.useFakeTimers({ now: NOW * 1000, toFake: ["Date"] });
+    let last = NOW;
+    const fetchMock = fakeFeed(NOW - 10_000 * BAR, () => last);
+    vi.stubGlobal("fetch", fetchMock);
+    const symbol = `GainX-${sym}`;
+    const from = NOW - 5000 * BAR;
+
+    // The chart asks; its first page arrives on the next tick.
+    const first = wt.weltradeHistory(symbol, "5m", from);
+    await wt.tick();
+    const got = await first;
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(got.length).toBe(1999);
+    expect(got.at(-1)!.time).toBe(NOW);
+
+    // Then: history page, refresh, history page, refresh… one request per tick.
+    for (let i = 0; i < 4; i++) await wt.tick();
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+    const all = await wt.weltradeHistory(symbol, "5m", from, 0);
+    expect(all.length).toBe(5001);
+    expect(all[0].time).toBe(from);
+    expect(all.every((c, i) => i === 0 || c.time - all[i - 1].time === BAR)).toBe(true);
+    expect(wt.weltradeStatus(symbol).loadingHistory).toBe(false);
+
+    // A new bar appears: the next ticks only refresh the newest bars, with a tiny request.
+    last = NOW + BAR;
+    vi.setSystemTime((NOW + BAR) * 1000);
+    await wt.weltradeTail(symbol, "5m", 2, 0); // the open chart keeps polling
+    await wt.tick();
+    const lastUrl = new URL(fetchMock.mock.calls.at(-1)![0] as string);
+    expect(Number(lastUrl.searchParams.get("limit"))).toBeLessThan(5);
+    expect(Number(lastUrl.searchParams.get("limit"))).toBeGreaterThan(2);
+    const tail = await wt.weltradeTail(symbol, "5m", 2, 0);
+    expect(tail.map((c) => c.time)).toEqual([NOW, NOW + BAR]);
+  });
+
+  it("stops requesting for charts nobody has asked about for a while", async () => {
+    vi.useFakeTimers({ now: NOW * 1000, toFake: ["Date"] });
+    const fetchMock = fakeFeed(NOW - 100 * BAR, () => NOW);
+    vi.stubGlobal("fetch", fetchMock);
+    const p = wt.weltradeTail(`GainX-${sym}`, "5m", 10);
+    await wt.tick();
+    await p;
+    vi.setSystemTime((NOW + 60) * 1000);
+    await wt.tick();
+    await wt.tick();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("after a 429, sends nothing until Retry-After has passed", async () => {
+    vi.useFakeTimers({ now: NOW * 1000, toFake: ["Date"] });
+    const fetchMock = vi.fn(async () => new Response("", { status: 429, headers: { "retry-after": "120" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    void wt.weltradeTail(`GainX-${sym}`, "5m", 10, 0);
+    await wt.tick();
+    expect(wt.weltradeStatus().blockedUntil).toBe((NOW + 120) * 1000);
+    vi.setSystemTime((NOW + 60) * 1000);
+    void wt.weltradeTail(`GainX-${sym}`, "5m", 10, 0);
+    await wt.tick();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});

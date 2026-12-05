@@ -126,7 +126,7 @@ function fmtDate(d: Date): string {
 }
 
 const RANGE_DAYS: Record<string, number> = {
-  "1D": 5, "5D": 10, "1M": 35, "6M": 190, YTD: 400, "1Y": 400, "5Y": 1900, MAX: 7300,
+  "1D": 5, "5D": 10, "1M": 35, "2M": 65, "6M": 190, YTD: 400, "1Y": 400, "5Y": 1900, MAX: 7300,
 };
 
 export async function history(symbol: string, rangeKey: string): Promise<Candle[]> {

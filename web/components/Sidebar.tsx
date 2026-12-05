@@ -4,6 +4,7 @@ import { useTerminal, type WidgetType } from "../store/terminal";
 
 const ITEMS: Array<{ type: WidgetType; label: string; key: string }> = [
   { type: "chart", label: "CHART", key: "⌥1" },
+  { type: "footprint", label: "FOOTPRINT", key: "" },
   { type: "quote", label: "QUOTE", key: "⌥2" },
   { type: "news", label: "NEWS", key: "⌥3" },
   { type: "screener", label: "SCREENER", key: "⌥4" },

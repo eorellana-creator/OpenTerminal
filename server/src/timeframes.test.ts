@@ -3,6 +3,9 @@ import {
   aggregateByCountPerDay,
   aggregateBySeconds,
   aggregateWeekly,
+  isRangeKey,
+  rangeStart,
+  trimToRange,
   isTimeframe,
   pointsToMinuteCandles,
 } from "./timeframes.js";
@@ -50,5 +53,29 @@ describe("timeframes", () => {
       c(60, 10, 10, 10, 10, 0),
       c(120, 10, 10, 9, 9, 0),
     ]);
+  });
+});
+
+describe("range helpers", () => {
+  const c = (time: number) => ({ time, open: 1, high: 1, low: 1, close: 1, volume: 0 });
+  const DAY = 86_400;
+
+  it("rangeStart counts back from now, YTD from Jan 1 UTC, MAX unbounded", () => {
+    const now = Date.UTC(2026, 11, 2) / 1000;
+    expect(rangeStart("6M", now)).toBe(now - 182 * DAY);
+    expect(rangeStart("YTD", now)).toBe(Date.UTC(2026, 0, 1) / 1000);
+    expect(rangeStart("MAX", now)).toBeNull();
+  });
+
+  it("trimToRange measures from the newest candle and keeps at least two", () => {
+    const cs = [c(0), c(10 * DAY), c(20 * DAY), c(40 * DAY)];
+    expect(trimToRange(cs, "1M").map((x) => x.time)).toEqual([10 * DAY, 20 * DAY, 40 * DAY]);
+    expect(trimToRange(cs, "1D").map((x) => x.time)).toEqual([20 * DAY, 40 * DAY]);
+    expect(trimToRange(cs, "MAX")).toHaveLength(4);
+  });
+
+  it("isRangeKey accepts only the chart's ranges", () => {
+    expect(isRangeKey("6M")).toBe(true);
+    expect(isRangeKey("7M")).toBe(false);
   });
 });

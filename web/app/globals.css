@@ -37,12 +37,25 @@ body {
 }
 
 .terminal-panel {
+  /* Own stacking context, so z-indexes inside a widget can't rise above the resize corner. */
+  position: relative;
+  isolation: isolate;
   background: var(--panel);
   border: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   height: 100%;
   overflow: hidden;
+}
+
+.terminal-panel.focused {
+  border-color: var(--amber);
+}
+
+.terminal-panel.focused .panel-title,
+.terminal-panel.focused .panel-title * {
+  background: var(--amber);
+  color: #000;
 }
 
 .panel-title {
@@ -148,6 +161,44 @@ button.term-btn.active {
   background: var(--amber-dim) !important;
   opacity: 0.2;
 }
+/* Resize corner: always drawn above the panel's content (chart canvases,
+   legend and countdown labels set their own z-index), in every workspace. */
+.react-grid-item > .react-resizable-handle {
+  z-index: 50;
+  opacity: 1 !important;
+  display: block !important;
+}
 .react-grid-item > .react-resizable-handle::after {
   border-color: var(--amber-dim) !important;
+}
+.react-grid-item > .react-resizable-handle:hover::after {
+  border-color: var(--amber) !important;
+}
+
+/* Top-level workspace tabs (Mercados / Weltrade) */
+.workspace-tabs {
+  display: flex;
+  gap: 2px;
+  padding: 0 4px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.workspace-tabs button {
+  padding: 4px 14px;
+  font-size: 11px;
+  font-family: inherit;
+  letter-spacing: 0.05em;
+  color: var(--text-dim);
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+}
+.workspace-tabs button:hover {
+  color: var(--text);
+}
+.workspace-tabs button.active {
+  color: var(--amber);
+  border-bottom-color: var(--amber);
 }

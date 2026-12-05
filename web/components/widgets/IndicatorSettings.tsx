@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   OSCILLATORS, SIGNAL_SOURCES, STOCHS, isStoch, useChartIndicators,
-  type OscKey, type OscSettings, type SignalSettings,
+  type BollSettings, type OscKey, type OscSettings, type SignalSettings,
 } from "../../store/chartIndicators";
 
 const TITLE: Record<OscKey, string> = {
@@ -15,8 +15,8 @@ const TITLE: Record<OscKey, string> = {
 };
 
 /** Number input that lets you clear/retype freely and only commits values within [min, max]. */
-function NumField({ label, value, min, max, onChange }: {
-  label: string; value: number; min: number; max: number; onChange: (n: number) => void;
+function NumField({ label, value, min, max, step = 1, onChange }: {
+  label: string; value: number; min: number; max: number; step?: number; onChange: (n: number) => void;
 }) {
   const [draft, setDraft] = useState(String(value));
   useEffect(() => setDraft(String(value)), [value]);
@@ -25,16 +25,24 @@ function NumField({ label, value, min, max, onChange }: {
       <span className="dim">{label}</span>
       <input
         type="number"
-        className="w-16 text-right"
+        className="w-16 shrink-0 text-right"
         min={min}
         max={max}
+        step={step}
         value={draft}
         onChange={(e) => {
           setDraft(e.target.value);
           const n = Number(e.target.value);
-          if (e.target.value !== "" && Number.isFinite(n) && n >= min && n <= max) onChange(Math.round(n));
+          if (e.target.value !== "" && Number.isFinite(n) && n >= min && n <= max) onChange(step < 1 ? Math.round(n / step) * step : Math.round(n));
         }}
-        onBlur={() => setDraft(String(value))}
+        onBlur={() => {
+          // out-of-range entries snap to the nearest limit instead of being silently dropped
+          const n = Number(draft);
+          if (draft === "" || !Number.isFinite(n)) return setDraft(String(value));
+          const c = Math.min(max, Math.max(min, step < 1 ? Math.round(n / step) * step : Math.round(n)));
+          setDraft(String(c));
+          if (c !== value) onChange(c);
+        }}
       />
     </label>
   );
@@ -82,6 +90,48 @@ function Popover({ title, onClose, children }: { title: string; onClose: () => v
       </div>
       {children}
     </div>
+  );
+}
+
+export function BollSettingsPanel({ widgetId, settings, onClose }: {
+  widgetId: string;
+  settings: BollSettings;
+  onClose: () => void;
+}) {
+  const update = useChartIndicators((s) => s.updateBoll);
+  const reset = useChartIndicators((s) => s.resetBoll);
+  const set = (patch: Partial<BollSettings>) => update(widgetId, patch);
+  return (
+    <Popover title="BOLL — Bollinger Bands" onClose={onClose}>
+      <NumField label="Period" value={settings.period} min={2} max={200} onChange={(period) => set({ period })} />
+      <NumField
+        label="Std. deviations"
+        value={settings.stdDev}
+        min={0.1}
+        max={5}
+        step={0.1}
+        onChange={(stdDev) => set({ stdDev: Number(stdDev.toFixed(1)) })}
+      />
+      <ColorField label="Upper band" value={settings.upperColor} onChange={(upperColor) => set({ upperColor })} />
+      <ColorField label="Middle (SMA)" value={settings.middleColor} onChange={(middleColor) => set({ middleColor })} />
+      <ColorField label="Lower band" value={settings.lowerColor} onChange={(lowerColor) => set({ lowerColor })} />
+      <label className="flex items-center justify-between gap-3">
+        <span className="dim">Show middle line</span>
+        <input
+          type="checkbox"
+          checked={settings.showMiddle}
+          onChange={(e) => set({ showMiddle: e.target.checked })}
+          style={{ padding: 0 }}
+        />
+      </label>
+      <p className="dim text-[10px] leading-snug">
+        Middle = SMA of the close over “Period”. Upper / lower = middle ± “Std. deviations” × the standard
+        deviation of the close over the same period. Drawn over the price.
+      </p>
+      <button className="term-btn self-start mt-1" onClick={() => reset(widgetId)}>
+        Reset defaults
+      </button>
+    </Popover>
   );
 }
 
@@ -145,7 +195,7 @@ export function SignalSettingsPanel({ widgetId, settings, active, onClose }: {
         label="Past signals shown"
         value={settings.historyCount}
         min={0}
-        max={50}
+        max={500}
         onChange={(historyCount) => update(widgetId, { historyCount })}
       />
       <ColorField label="Buy arrow" value={settings.buyColor} onChange={(buyColor) => update(widgetId, { buyColor })} />
