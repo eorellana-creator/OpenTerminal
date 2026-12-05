@@ -5,7 +5,7 @@ import { fmt } from "../lib/api";
 import type { BacktestParams, BacktestResult, OscParams, TradeParams } from "../lib/backtest/engine";
 import { cancelBacktest, startBacktest } from "../lib/backtest/runner";
 import { periodWindow, TF_SECONDS } from "../lib/backtest/data";
-import { BT_RANGES, BT_SOURCES, BT_TIMEFRAMES, useBacktest, type BtRange } from "../store/backtest";
+import { BT_RANGES, BT_SOURCES, BT_TIMEFRAMES, DEFAULT_BT_PARAMS, useBacktest, type BtRange } from "../store/backtest";
 import { NumField } from "./widgets/IndicatorSettings";
 import BacktestTradeChart from "./BacktestTradeChart";
 
@@ -78,7 +78,7 @@ function Detail({ symbol, result, capital }: { symbol: string; result: BacktestR
   const [open, setOpen] = useState<number | null>(null);
   const reasons = trades.reduce<Record<string, number>>((m, t) => ({ ...m, [t.exitReason]: (m[t.exitReason] ?? 0) + 1 }), {});
   return (
-    <div className="flex flex-col gap-2 min-h-0 border border-[var(--border)] bg-[var(--panel)] p-2">
+    <div className="flex flex-col gap-2 shrink-0 border border-[var(--border)] bg-[var(--panel)] p-2">
       <div className="text-[11px] flex flex-wrap gap-x-4 gap-y-0.5">
         <span className="text-[var(--amber)]">{symbol}</span>
         <span>Periodo probado: <b>{date(result.stats.from)}</b> → <b>{date(result.stats.to)}</b></span>
@@ -87,7 +87,12 @@ function Detail({ symbol, result, capital }: { symbol: string; result: BacktestR
           <b>{trades.length}</b> operaciones ({longs} largos, {trades.length - longs} cortos) · {wins} ganadas, {trades.length - wins} perdidas
         </span>
         <span className="dim">
-          Cierres: {reasons.signal ?? 0} por señal, {reasons.stop ?? 0} stop, {reasons.target ?? 0} objetivo, {reasons.end ?? 0} al final
+          Cierres: {reasons.signal ?? 0} por señal, {reasons.stop ?? 0} stop, {reasons.breakeven ?? 0} BE, {reasons.target ?? 0} objetivo, {reasons.end ?? 0} al final
+        </span>
+        <span>
+          Ganancia media <span className="up">{fmt(result.stats.avgWin)}</span> · pérdida media{" "}
+          <span className="down">{fmt(result.stats.avgLoss)}</span>
+          {result.stats.avgLoss > 0 && <> · ratio <b>1:{fmt(result.stats.avgWin / result.stats.avgLoss, 2)}</b></>}
         </span>
         <span>Capital: {fmt(capital)} → <span className={tone(result.stats.netPnl)}>{fmt(capital + result.stats.netPnl)}</span></span>
       </div>
@@ -108,7 +113,7 @@ function Detail({ symbol, result, capital }: { symbol: string; result: BacktestR
                 <td className={`text-left px-2 ${t.side === "long" ? "up" : "down"}`}>{t.side === "long" ? "LARGO" : "CORTO"}</td>
                 <td>{date(t.entryTime)}</td><td>{fmt(t.entryPrice)}</td>
                 <td>{date(t.exitTime)}</td><td>{fmt(t.exitPrice)}</td>
-                <td className="dim">{{ signal: "señal", stop: "stop", target: "objetivo", end: "fin" }[t.exitReason]}</td>
+                <td className="dim">{{ signal: "señal", stop: "stop", breakeven: "BE", target: "objetivo", end: "fin" }[t.exitReason]}</td>
                 <td>{t.bars}</td>
                 <td
                   className={`${tone(t.pnl)} cursor-pointer underline decoration-dotted underline-offset-2 hover:bg-[#1a1a1a]`}
@@ -158,11 +163,54 @@ export default function BacktestWorkspace() {
   const total = Object.keys(runs).length;
 
   const setTrade = (patch: Partial<TradeParams>) => setParams({ ...params, trade: { ...params.trade, ...patch } });
+  const setBreakEven = (patch: Partial<BacktestParams["strategy"]["breakEven"]>) =>
+    setParams({ ...params, strategy: { ...params.strategy, breakEven: { ...params.strategy.breakEven, ...patch } } });
   const setSignal = (patch: Partial<BacktestParams["strategy"]["signal"]>) =>
     setParams({ ...params, strategy: { ...params.strategy, signal: { ...params.strategy.signal, ...patch } } });
   const setOsc = <K extends keyof OscParams>(k: K, patch: Partial<OscParams[K]>) =>
     setParams({ ...params, strategy: { ...params.strategy, osc: { ...params.strategy.osc, [k]: { ...params.strategy.osc[k], ...patch } } } });
 
+  // Levels that leave no neutral band (e.g. 3 / 3) make an oscillator vote all the time.
+  const badLevels = OSC_KEYS.filter((k) => {
+    const o = params.strategy.osc[k];
+    return o.on && o.overbought - o.oversold < 20;
+  });
+  const resetLevels = () => {
+    const osc = { ...params.strategy.osc };
+    for (const k of badLevels) {
+      const d = DEFAULT_BT_PARAMS.strategy.osc[k];
+      osc[k] = { ...osc[k], oversold: d.oversold, overbought: d.overbought } as never;
+    }
+    setParams({ ...params, strategy: { ...params.strategy, osc } });
+  };
+  const hasStop = params.trade.slTpUnit === "points" ? params.trade.stopLossPts > 0 : params.trade.stopLossPct > 0;
+  /** Risk 1% per trade, target 3× the stop, exits only at stop/target; a starting stop if there is none. */
+  const applyRule13 = () =>
+    setTrade({
+      sizing: "risk", riskPct: 1, rr: 3, exitOnSignal: false,
+      ...(hasStop ? {} : source === "weltrade" ? { slTpUnit: "points" as const, stopLossPts: 300 } : { slTpUnit: "pct" as const, stopLossPct: 1 }),
+    });
+  /**
+   * The setup that lost least in the FlipX-1 study (5m data of 2026, 8,640 combinations, 3 periods): few, larger
+   * trades so fees weigh less — 15m bars, strict signals, a wide stop, exits only at stop/target, 1% risk.
+   * Keeps the capital and fee you entered.
+   */
+  const applyRecommended = () => {
+    if (BT_TIMEFRAMES[source].includes("15m")) setTimeframe("15m");
+    if (source !== "aggr") setRange("YTD");
+    setParams({
+      strategy: {
+        osc: DEFAULT_BT_PARAMS.strategy.osc,
+        signal: { minInZone: 4, confirm: "STOCH1", cooldown: 5, zoneMemory: 3 },
+        breakEven: { on: true, mode: "r", bars: 2, r: 1 },
+      },
+      trade: {
+        ...params.trade,
+        sizing: "risk", riskPct: 1, maxLeverage: 10, rr: 2, exitOnSignal: false, direction: "both",
+        ...(source === "weltrade" ? { slTpUnit: "points" as const, stopLossPts: 800 } : { slTpUnit: "pct" as const, stopLossPct: 1 }),
+      },
+    });
+  };
   const voting = OSC_KEYS.filter((k) => params.strategy.osc[k].on).length;
   const canRun = selected.length > 0 && voting > 0 && !running;
 
@@ -191,7 +239,7 @@ export default function BacktestWorkspace() {
 
   return (
     <div className="p-2 flex flex-col gap-2 h-full overflow-auto">
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2">
+      <div className="shrink-0 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2">
         <Section title={`Datos · ${BT_SOURCES.find((s) => s.key === source)?.label}`}>
           <Select
             label="Temporalidad"
@@ -239,9 +287,11 @@ export default function BacktestWorkspace() {
             <thead className="dim">
               <tr className="[&>th]:cursor-help">
                 <th className="text-left" title="Marca los osciladores que participan en la votación de la señal.">Vota</th>
-                <th title="Velas que usa el oscilador. RSI: su periodo. Estocásticos: el periodo de %K (suavizado y %D usan los valores por defecto).">Periodo</th>
-                <th title="Nivel de sobreventa: por debajo, el oscilador vota BUY.">Sobrev.</th>
-                <th title="Nivel de sobrecompra: por encima, el oscilador vota SELL.">Sobrec.</th>
+                <th title="Velas que usa el oscilador. RSI: su periodo. Estocástico: el periodo de %K (el 1er número de «STOCH(5,3,3)» en el gráfico).">Periodo</th>
+                <th title="Estocástico: suavizado de %K (el 2º número de «STOCH(5,3,3)»).">Suav.</th>
+                <th title="Estocástico: periodo de %D, la media de %K (el 3er número de «STOCH(5,3,3)»).">%D</th>
+                <th title="NIVEL de sobreventa (0–100), no un periodo: por debajo, el oscilador vota BUY. Típico: RSI 30, estocástico 20.">Sobrev.</th>
+                <th title="NIVEL de sobrecompra (0–100), no un periodo: por encima, el oscilador vota SELL. Típico: RSI 70, estocástico 80.">Sobrec.</th>
               </tr>
             </thead>
             <tbody>
@@ -249,7 +299,7 @@ export default function BacktestWorkspace() {
                 const o = params.strategy.osc[k];
                 const num = (field: string, v: number, min: number, max: number) => (
                   <input
-                    type="number" className="w-14 text-right" value={v} min={min} max={max}
+                    type="number" className="w-12 text-right" value={v} min={min} max={max}
                     onChange={(e) => {
                       const n = Math.round(Number(e.target.value));
                       if (e.target.value !== "" && n >= min && n <= max) setOsc(k, { [field]: n } as never);
@@ -265,6 +315,8 @@ export default function BacktestWorkspace() {
                       </label>
                     </td>
                     <td className="text-center">{"period" in o ? num("period", o.period, 2, 200) : num("kPeriod", o.kPeriod, 2, 200)}</td>
+                    <td className="text-center">{"kSmooth" in o ? num("kSmooth", o.kSmooth, 1, 100) : <span className="dim">—</span>}</td>
+                    <td className="text-center">{"dPeriod" in o ? num("dPeriod", o.dPeriod, 1, 100) : <span className="dim">—</span>}</td>
                     <td className="text-center">{num("oversold", o.oversold, 1, 99)}</td>
                     <td className="text-center">{num("overbought", o.overbought, 1, 99)}</td>
                   </tr>
@@ -272,6 +324,13 @@ export default function BacktestWorkspace() {
               })}
             </tbody>
           </table>
+          {badLevels.length > 0 && (
+            <p className="down text-[10px] leading-snug">
+              ⚠ Niveles incoherentes en {badLevels.join(", ")}: la sobreventa debe ser menor que la sobrecompra y con margen
+              (p. ej. 20 / 80). Así el oscilador está «en zona» casi siempre y las señales no significan nada.{" "}
+              <button className="underline" onClick={resetLevels}>Poner niveles típicos</button>
+            </p>
+          )}
           <NumField label="Mín. en zona" hint="Cuántos de los osciladores que votan deben estar a la vez en sobreventa (para BUY) o sobrecompra (para SELL) para dar señal." value={params.strategy.signal.minInZone} min={1} max={4} onChange={(minInZone) => setSignal({ minInZone })} />
           <NumField label="Memoria de zona (barras)" hint="Un oscilador cuenta como «en zona» si lo estuvo en alguna de las últimas N velas. Sirve para no perder la señal cuando la confirmación llega una o dos velas después del extremo. 0 = solo la vela actual." value={params.strategy.signal.zoneMemory} min={0} max={10} onChange={(zoneMemory) => setSignal({ zoneMemory })} />
           <NumField label="Cooldown (barras)" hint="Velas mínimas entre dos señales del mismo lado. Evita una ráfaga de flechas seguidas mientras el precio sigue en la zona." value={params.strategy.signal.cooldown} min={0} max={100} onChange={(cooldown) => setSignal({ cooldown })} />
@@ -282,14 +341,126 @@ export default function BacktestWorkspace() {
             options={[{ value: "none", label: "Ninguno" }, ...["STOCH1", "STOCH2", "STOCH3"].map((k) => ({ value: k, label: k }))]}
             onChange={(confirm) => setSignal({ confirm })}
           />
+          <div className="border-t border-[var(--border)] pt-1.5 mt-0.5 flex flex-col gap-1">
+            <label
+              className="flex items-center gap-1.5 cursor-help"
+              title="Break-even: el stop se mueve al precio de entrada (más las comisiones de ida y vuelta, para que salir ahí sea 0) desde la vela siguiente. A partir de ahí, como mucho sale «a la par». Si cierra ahí, el motivo aparece como «BE»."
+            >
+              <input
+                type="checkbox"
+                checked={params.strategy.breakEven.on}
+                onChange={(e) => setBreakEven({ on: e.target.checked })}
+                style={{ padding: 0 }}
+              />
+              <span className={params.strategy.breakEven.on ? "text-[var(--amber)]" : "dim"}>Break-even (SL a la entrada)</span>
+            </label>
+            {params.strategy.breakEven.on && (
+              <>
+                <Select<BacktestParams["strategy"]["breakEven"]["mode"]>
+                  label="Activar cuando"
+                  hint="Por distancia (+R): cuando el precio avanza a favor R veces la distancia del stop inicial (con stop de 500 y R = 1, al ir +500). Protege solo las operaciones que de verdad despegan. Por velas: tras N cierres seguidos en positivo."
+                  value={params.strategy.breakEven.mode}
+                  options={[{ value: "r", label: "Avance de +R" }, { value: "bars", label: "N velas en positivo" }]}
+                  onChange={(mode) => setBreakEven({ mode })}
+                />
+                {params.strategy.breakEven.mode === "r" ? (
+                  <NumField
+                    label="Avance a favor (R)"
+                    hint="Múltiplo de la distancia del stop inicial que debe avanzar el precio a favor (en algún momento de la vela) para mover el stop a la entrada. 1 = lo mismo que arriesgas."
+                    value={params.strategy.breakEven.r}
+                    min={0.1}
+                    max={20}
+                    step={0.1}
+                    onChange={(r) => setBreakEven({ r })}
+                  />
+                ) : (
+                  <NumField
+                    label="Velas seguidas en positivo"
+                    hint="Cierres seguidos por encima de la entrada (más comisiones) en un largo, o por debajo en un corto. Si una vela cierra en contra, la cuenta vuelve a cero."
+                    value={params.strategy.breakEven.bars}
+                    min={1}
+                    max={100}
+                    onChange={(bars) => setBreakEven({ bars })}
+                  />
+                )}
+                {params.strategy.breakEven.mode === "r" && !hasStop && (
+                  <p className="down text-[10px]">El avance en R se mide con el stop loss: pon uno en Operativa.</p>
+                )}
+              </>
+            )}
+          </div>
         </Section>
 
         <Section title="Operativa">
           <NumField label="Capital inicial" hint="Dinero con el que empieza la simulación. Las ganancias y pérdidas se acumulan sobre él." value={params.trade.capital} min={1} max={1e9} onChange={(capital) => setTrade({ capital })} />
-          <NumField label="Tamaño (% del capital)" hint="Parte del capital disponible que se invierte en cada operación. 100 = todo el capital en cada entrada." value={params.trade.sizePct} min={1} max={100} onChange={(sizePct) => setTrade({ sizePct })} />
+          <button
+            className="term-btn text-left"
+            onClick={applyRule13}
+            title="Riesgo fijo del 1% del capital por operación, objetivo = 3 × stop y cierre solo por stop u objetivo (la señal contraria no corta la operación). Si no hay stop, pone uno de partida."
+          >
+            ⚖ Aplicar regla 1:3 (arriesgar 1, buscar 3)
+          </button>
+          <Select<TradeParams["sizing"]>
+            label="Tamaño de la posición"
+            hint="Riesgo fijo: el tamaño se calcula para que, si salta el stop, pierdas exactamente el % de capital indicado (lo profesional). % del capital: inviertes siempre la misma parte del capital, sin mirar dónde está el stop."
+            value={params.trade.sizing}
+            options={[{ value: "risk", label: "Riesgo fijo" }, { value: "capital", label: "% del capital" }]}
+            onChange={(sizing) => setTrade({ sizing })}
+          />
+          {params.trade.sizing === "risk" ? (
+            <>
+              <NumField label="Riesgo por operación (%)" hint="Lo que pierdes del capital si salta el stop. 1 = con 2.000 de capital arriesgas 20 por operación; con R = 3 ganas 60 si llega al objetivo." value={params.trade.riskPct} min={0.01} max={100} step={0.01} onChange={(riskPct) => setTrade({ riskPct })} />
+              <NumField label="Apalancamiento máx. (×)" hint="Tope del tamaño de la posición como múltiplo del capital. Con stops muy ajustados el riesgo fijo pediría posiciones enormes: este límite lo impide (y entonces arriesgas menos que el % indicado)." value={params.trade.maxLeverage} min={1} max={1000} onChange={(maxLeverage) => setTrade({ maxLeverage })} />
+              {!hasStop && <p className="down text-[10px]">Sin stop loss no se puede calcular el riesgo: se usará el % del capital.</p>}
+            </>
+          ) : (
+
+            <NumField label="Tamaño (% del capital)" hint="Parte del capital disponible que se invierte en cada operación. 100 = todo el capital en cada entrada." value={params.trade.sizePct} min={1} max={100} onChange={(sizePct) => setTrade({ sizePct })} />
+          )}
           <NumField label="Comisión por lado (%)" hint="Comisión que se cobra al entrar y otra vez al salir, en % del importe de la operación. Úsala también para simular el spread." value={params.trade.feePct} min={0} max={5} step={0.01} onChange={(feePct) => setTrade({ feePct })} />
-          <NumField label="Stop loss (%, 0 = no)" hint="Cierra la operación si el precio va en contra este % desde la entrada. 0 = sin stop: solo cierra la señal contraria." value={params.trade.stopLossPct} min={0} max={100} step={0.1} onChange={(stopLossPct) => setTrade({ stopLossPct })} />
-          <NumField label="Take profit (%, 0 = no)" hint="Cierra la operación con ganancia cuando el precio avanza este % a favor desde la entrada. 0 = sin objetivo." value={params.trade.takeProfitPct} min={0} max={1000} step={0.1} onChange={(takeProfitPct) => setTrade({ takeProfitPct })} />
+          <Select<TradeParams["slTpUnit"]>
+            label="Stop / objetivo en"
+            hint="Cómo se miden el stop loss y el take profit: en % del precio de entrada o en puntos de precio (p. ej. 300 en un sintético)."
+            value={params.trade.slTpUnit}
+            options={[{ value: "pct", label: "% del precio" }, { value: "points", label: "Puntos" }]}
+            onChange={(slTpUnit) => setTrade({ slTpUnit })}
+          />
+          {params.trade.slTpUnit === "pct" ? (
+            <>
+              <NumField label="Stop loss (%, 0 = no)" hint="Cierra la operación si el precio va en contra este % desde la entrada. 0 = sin stop: solo cierra la señal contraria." value={params.trade.stopLossPct} min={0} max={100} step={0.01} onChange={(stopLossPct) => setTrade({ stopLossPct })} />
+              {params.trade.rr === 0 && (<NumField label="Take profit (%, 0 = no)" hint="Cierra la operación con ganancia cuando el precio avanza este % a favor desde la entrada. 0 = sin objetivo." value={params.trade.takeProfitPct} min={0} max={1000} step={0.01} onChange={(takeProfitPct) => setTrade({ takeProfitPct })} />)}
+            </>
+          ) : (
+            <>
+              <NumField label="Stop loss (puntos, 0 = no)" hint="Cierra la operación si el precio va en contra estos puntos desde la entrada (p. ej. 300 = de 108.600 a 108.300 en un largo). 0 = sin stop." value={params.trade.stopLossPts} min={0} max={1e9} step={0.00001} onChange={(stopLossPts) => setTrade({ stopLossPts })} />
+              {params.trade.rr === 0 && (<NumField label="Take profit (puntos, 0 = no)" hint="Cierra la operación con ganancia cuando el precio avanza estos puntos a favor desde la entrada. 0 = sin objetivo." value={params.trade.takeProfitPts} min={0} max={1e9} step={0.00001} onChange={(takeProfitPts) => setTrade({ takeProfitPts })} />)}
+            </>
+          )}
+          <NumField
+            label="Riesgo:beneficio (R, 0 = manual)"
+            hint="Objetivo = distancia del stop × R. Con R = 3 arriesgas 1 para ganar 3: basta acertar algo más de 1 de cada 4 operaciones para no perder (antes de comisiones). 0 = usar el take profit manual."
+            value={params.trade.rr}
+            min={0}
+            max={20}
+            step={0.1}
+            onChange={(rr) => setTrade({ rr })}
+          />
+          {params.trade.rr > 0 && (
+            <div className="dim text-[10px]">
+              {hasStop
+                ? `Objetivo = ${params.trade.slTpUnit === "points" ? `${fmt(params.trade.stopLossPts * params.trade.rr)} puntos` : `${fmt(params.trade.stopLossPct * params.trade.rr)}%`} (stop × ${params.trade.rr})`
+                : "Pon un stop loss: el objetivo se calcula a partir de él."}
+            </div>
+          )}
+          <label className="flex items-center justify-between gap-3">
+            <span
+              className="dim cursor-help underline decoration-dotted underline-offset-2"
+              title="Activado: la señal contraria cierra la operación (y abre la opuesta). Desactivado: la operación solo termina en el stop o en el objetivo, así se respeta el riesgo:beneficio elegido; las señales contrarias se ignoran mientras hay una abierta."
+            >
+              Cerrar con señal contraria
+            </span>
+            <input type="checkbox" checked={params.trade.exitOnSignal} onChange={(e) => setTrade({ exitOnSignal: e.target.checked })} style={{ padding: 0 }} />
+          </label>
           <Select<TradeParams["direction"]>
             label="Dirección"
             hint="Qué operaciones abre: largos con BUY, cortos con SELL, o ambos. Con ambos, cada señal contraria cierra la posición y abre la opuesta."
@@ -305,6 +476,16 @@ export default function BacktestWorkspace() {
             se miran con el máximo y mínimo de cada vela (si toca ambos, cuenta el stop). Se calcula en un hilo aparte: los
             gráficos no se frenan y puedes cambiar de pestaña mientras corre.
           </p>
+          <button
+            className="term-btn text-left border-[var(--amber)] text-[var(--amber)] disabled:opacity-40"
+            disabled={running}
+            onClick={applyRecommended}
+            title={"Configuración que menos perdió en el estudio de FlipX-1 (2026): 15m, osciladores por defecto (RSI 30/70, estocásticos 20/80), Mín. en zona 4, confirmar STOCH1, stop 800 puntos" +
+              (source === "weltrade" ? "" : " (1% fuera de Weltrade)") +
+              ", R = 2, solo stop/objetivo, BE en +1R, riesgo 1% por operación y periodo «Este año». Mantiene tu capital y comisión. No garantiza ganancias: es la que mejor controla las pérdidas."}
+          >
+            ★ Aplicar configuración recomendada
+          </button>
           <div className="flex gap-1 mt-auto">
             <button
               className="term-btn flex-1 disabled:opacity-40"
@@ -332,7 +513,7 @@ export default function BacktestWorkspace() {
       </div>
 
       {total > 0 && (
-        <div className="border border-[var(--border)] bg-[var(--panel)] overflow-auto">
+        <div className="shrink-0 border border-[var(--border)] bg-[var(--panel)] overflow-x-auto">
           <table className="w-full text-[11px]">
             <thead className="bg-[var(--panel-2)] dim">
               <tr className="text-right">

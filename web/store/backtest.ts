@@ -39,8 +39,13 @@ export const DEFAULT_BT_PARAMS: BacktestParams = {
       cooldown: DEFAULT_SIGNALS.cooldown,
       zoneMemory: DEFAULT_SIGNALS.zoneMemory,
     },
+    breakEven: { on: false, mode: "r", bars: 2, r: 1 },
   },
-  trade: { capital: 10_000, sizePct: 100, feePct: 0.05, stopLossPct: 0, takeProfitPct: 0, direction: "both" },
+  trade: {
+    capital: 10_000, sizing: "capital", sizePct: 100, riskPct: 1, maxLeverage: 10, rr: 0, exitOnSignal: true, feePct: 0.05,
+    slTpUnit: "pct", stopLossPct: 0, takeProfitPct: 0, stopLossPts: 0, takeProfitPts: 0,
+    direction: "both",
+  },
 };
 
 function pickStoch(k: "STOCH1" | "STOCH2" | "STOCH3") {
@@ -114,6 +119,23 @@ export const useBacktest = create<BacktestState>()(
       version: 1,
       partialize: ({ source, selected, timeframe, range, customFrom, customTo, params }) =>
         ({ source, selected, timeframe, range, customFrom, customTo, params }),
+      // Saved parameters from an older version get any newer fields from the defaults.
+      merge: (persisted, current) => {
+        const p = (persisted ?? {}) as Partial<BacktestState>;
+        const d = DEFAULT_BT_PARAMS;
+        return {
+          ...current,
+          ...p,
+          params: {
+            strategy: {
+              osc: { ...d.strategy.osc, ...p.params?.strategy?.osc },
+              signal: { ...d.strategy.signal, ...p.params?.strategy?.signal },
+              breakEven: { ...d.strategy.breakEven, ...p.params?.strategy?.breakEven },
+            },
+            trade: { ...d.trade, ...p.params?.trade },
+          },
+        };
+      },
     }
   )
 );

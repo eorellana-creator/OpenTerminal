@@ -37,13 +37,13 @@ export function NumField({ label, value, min, max, step = 1, hint, onChange }: {
         onChange={(e) => {
           setDraft(e.target.value);
           const n = Number(e.target.value);
-          if (e.target.value !== "" && Number.isFinite(n) && n >= min && n <= max) onChange(step < 1 ? Math.round(n / step) * step : Math.round(n));
+          if (e.target.value !== "" && Number.isFinite(n) && n >= min && n <= max) onChange(step < 1 ? Number((Math.round(n / step) * step).toFixed(6)) : Math.round(n));
         }}
         onBlur={() => {
           // out-of-range entries snap to the nearest limit instead of being silently dropped
           const n = Number(draft);
           if (draft === "" || !Number.isFinite(n)) return setDraft(String(value));
-          const c = Math.min(max, Math.max(min, step < 1 ? Math.round(n / step) * step : Math.round(n)));
+          const c = Math.min(max, Math.max(min, step < 1 ? Number((Math.round(n / step) * step).toFixed(6)) : Math.round(n)));
           setDraft(String(c));
           if (c !== value) onChange(c);
         }}

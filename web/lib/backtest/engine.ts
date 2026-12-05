@@ -28,18 +28,44 @@ export type StrategyParams = {
   osc: OscParams;
   /** Same meaning as the chart's signal settings. */
   signal: SignalConfig;
+  /**
+   * Break-even: the stop moves to the entry price (plus round-trip fees), from
+   * the next bar on, once the trade has either closed `bars` bars in a row in
+   * profit (mode "bars"), or gone `r` times the initial stop distance in its
+   * favour at any point of a bar (mode "r"; needs a stop).
+   */
+  breakEven: { on: boolean; mode: "bars" | "r"; bars: number; r: number };
 };
 
 export type TradeParams = {
   capital: number;
+  /**
+   * How big each trade is: a share of equity ("capital", `sizePct`), or sized
+   * so that hitting the stop loses `riskPct` of equity ("risk"; needs a stop).
+   */
+  sizing: "capital" | "risk";
   /** Share of current equity put in each trade, 1–100. */
   sizePct: number;
+  /** Equity lost if the stop is hit, percent (sizing "risk"). */
+  riskPct: number;
+  /** Largest position as a multiple of equity (sizing "risk"); caps the size when the stop is very tight. */
+  maxLeverage: number;
+  /** Reward:risk. When > 0 the target is the stop distance × this, and the take-profit fields are ignored. */
+  rr: number;
+  /** Close (and reverse) on the opposite signal; off = trades only end at the stop or target. */
+  exitOnSignal: boolean;
   /** Fee per side, percent of notional. */
   feePct: number;
+  /** Whether stop/target are a percent of the entry price or a distance in price points. */
+  slTpUnit: "pct" | "points";
   /** 0 = off. */
   stopLossPct: number;
   /** 0 = off. */
   takeProfitPct: number;
+  /** 0 = off. Price distance from the entry (e.g. 300 on a synthetic index). */
+  stopLossPts: number;
+  /** 0 = off. */
+  takeProfitPts: number;
   direction: "long" | "short" | "both";
 };
 
@@ -51,7 +77,12 @@ export type Trade = {
   entryPrice: number;
   exitTime: number;
   exitPrice: number;
-  exitReason: "signal" | "stop" | "target" | "end";
+  exitReason: "signal" | "stop" | "breakeven" | "target" | "end";
+  /** Stop-loss and take-profit levels the trade had (null = none); the stop as set at entry. */
+  stopPrice: number | null;
+  /** When the stop was moved to the entry price (break-even), or null. */
+  breakEvenTime: number | null;
+  targetPrice: number | null;
   /** Net of fees, in account currency. */
   pnl: number;
   /** Net return on the position's notional, percent. */
@@ -74,6 +105,9 @@ export type BacktestStats = {
   profitFactor: number;
   maxDrawdownPct: number;
   avgTradePct: number;
+  /** Average winning and losing trade, account currency (loss as a positive number). */
+  avgWin: number;
+  avgLoss: number;
   /** Price change over the same bars, for comparison. */
   buyHoldPct: number;
   /** Share of bars with a position open, percent. */
@@ -113,7 +147,24 @@ export function strategySpecs(p: StrategyParams): { specs: IndicatorSpec[]; sour
   return { specs, sources };
 }
 
-type Position = { side: "long" | "short"; entryIdx: number; entryPrice: number; qty: number; entryFee: number };
+type Position = {
+  side: "long" | "short"; entryIdx: number; entryPrice: number; qty: number; entryFee: number;
+  stop: number | null; target: number | null;
+  /** Stop as set at entry (`stop` may later move to break-even). */
+  initialStop: number | null;
+  /** Consecutive closes in profit, and the bar the stop moved to break-even. */
+  profitStreak: number;
+  beIdx: number | null;
+};
+
+/** Stop-loss and take-profit prices for an entry, in the chosen unit. */
+export function stopLevels(tp: TradeParams, side: "long" | "short", entry: number): { stop: number | null; target: number | null } {
+  const dir = side === "long" ? 1 : -1;
+  const pts = tp.slTpUnit === "points";
+  const sl = pts ? tp.stopLossPts : (entry * tp.stopLossPct) / 100;
+  const tg = tp.rr > 0 && sl > 0 ? sl * tp.rr : pts ? tp.takeProfitPts : (entry * tp.takeProfitPct) / 100;
+  return { stop: sl > 0 ? entry - dir * sl : null, target: tg > 0 ? entry + dir * tg : null };
+}
 
 /** Period to trade in, unix seconds (inclusive). Bars before it only warm up the indicators. */
 export type BacktestWindow = { from: number; to: number };
@@ -152,15 +203,22 @@ export function runBacktest(allCandles: Candle[], params: BacktestParams, window
     trades.push({
       side: p.side, entryTime: candles[p.entryIdx].time, entryPrice: p.entryPrice,
       exitTime: candles[i].time, exitPrice: price, exitReason: reason,
+      stopPrice: p.initialStop, targetPrice: p.target, breakEvenTime: p.beIdx === null ? null : candles[p.beIdx].time,
       pnl, pnlPct: (pnl / (p.qty * p.entryPrice)) * 100, bars: i - p.entryIdx,
     });
     pos = null;
   };
   const open = (i: number, side: "long" | "short", price: number) => {
     if (cash <= 0 || price <= 0) return;
-    const notional = cash * (tp.sizePct / 100);
+    const levels = stopLevels(tp, side, price);
+    let notional = cash * (tp.sizePct / 100);
+    if (tp.sizing === "risk" && levels.stop !== null) {
+      // Size so that the stop costs riskPct of equity, within the leverage cap.
+      const risk = cash * (tp.riskPct / 100);
+      notional = Math.min((risk / Math.abs(price - levels.stop)) * price, cash * Math.max(1, tp.maxLeverage));
+    }
     const qty = notional / price;
-    pos = { side, entryIdx: i, entryPrice: price, qty, entryFee: notional * fee };
+    pos = { side, entryIdx: i, entryPrice: price, qty, entryFee: notional * fee, ...levels, initialStop: levels.stop, profitStreak: 0, beIdx: null };
   };
 
   for (let i = 0; i < candles.length; i++) {
@@ -168,7 +226,7 @@ export function runBacktest(allCandles: Candle[], params: BacktestParams, window
     // 1. Act on the previous bar's signal at this bar's open.
     if (pending) {
       const wantSide = pending === "buy" ? "long" : "short";
-      if (pos && pos.side !== wantSide) close(i, c.open, "signal");
+      if (pos && pos.side !== wantSide && tp.exitOnSignal) close(i, c.open, "signal");
       if (!pos && (wantSide === "long" ? allowLong : allowShort)) open(i, wantSide, c.open);
       pending = null;
     }
@@ -176,16 +234,40 @@ export function runBacktest(allCandles: Candle[], params: BacktestParams, window
     if (pos) {
       const p: Position = pos;
       const long = p.side === "long";
-      const stop = tp.stopLossPct > 0 ? p.entryPrice * (1 + (long ? -1 : 1) * (tp.stopLossPct / 100)) : null;
-      const target = tp.takeProfitPct > 0 ? p.entryPrice * (1 + (long ? 1 : -1) * (tp.takeProfitPct / 100)) : null;
+      const { stop, target } = p;
       const hitStop = stop !== null && (long ? c.low <= stop : c.high >= stop);
       const hitTarget = target !== null && (long ? c.high >= target : c.low <= target);
       if (hitStop) {
         const gapped = long ? c.open < stop! : c.open > stop!;
-        close(i, gapped ? c.open : stop!, "stop");
+        close(i, gapped ? c.open : stop!, p.beIdx !== null ? "breakeven" : "stop");
       } else if (hitTarget) {
         const gapped = long ? c.open > target! : c.open < target!;
         close(i, gapped ? c.open : target!, "target");
+      }
+    }
+    // 2b. Break-even: after N closes in a row in profit, the stop goes to the entry (used from the next bar).
+    const be = params.strategy.breakEven;
+    if (pos && be?.on) {
+      const p: Position = pos;
+      if (p.beIdx === null) {
+        const long = p.side === "long";
+        // Break-even level: the entry plus what the round trip costs in fees, so an exit there really nets zero.
+        // A close only counts as "in profit" beyond it, so the moved stop is always behind the price.
+        const level = p.entryPrice * (long ? 1 + 2 * fee : 1 - 2 * fee);
+        p.profitStreak = (long ? c.close > level : c.close < level) ? p.profitStreak + 1 : 0;
+        // +R: how far price went in the trade's favour this bar, against the initial stop distance.
+        const risk = p.initialStop === null ? 0 : Math.abs(p.entryPrice - p.initialStop);
+        const favour = long ? c.high - p.entryPrice : p.entryPrice - c.low;
+        const triggered =
+          be.mode === "r"
+            ? risk > 0 && favour >= Math.max(0.1, be.r) * risk && (long ? c.high > level : c.low < level)
+            : p.profitStreak >= Math.max(1, be.bars);
+        if (triggered) {
+          // Only ever tighten: never move a stop that is already past the level.
+          const better = p.stop === null || (long ? p.stop < level : p.stop > level);
+          if (better) p.stop = level;
+          p.beIdx = i;
+        }
       }
     }
     // 3. This bar's signal, for the next bar.
@@ -218,6 +300,8 @@ export function runBacktest(allCandles: Candle[], params: BacktestParams, window
       signals: signalAt.size,
       trades: trades.length,
       winRate: trades.length ? (wins.length / trades.length) * 100 : 0,
+      avgWin: wins.length ? grossWin / wins.length : 0,
+      avgLoss: trades.length > wins.length ? grossLoss / (trades.length - wins.length) : 0,
       netPnl: cash - tp.capital,
       netPct: ((cash - tp.capital) / tp.capital) * 100,
       profitFactor: grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? Infinity : 0,

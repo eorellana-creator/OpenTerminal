@@ -1,14 +1,18 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { CandlestickSeries, createChart, createSeriesMarkers, LineStyle, type UTCTimestamp } from "lightweight-charts";
+import {
+  CandlestickSeries, createChart, createSeriesMarkers, LineStyle, type SeriesMarker, type Time, type UTCTimestamp,
+} from "lightweight-charts";
 import { fmt } from "../lib/api";
 import type { Trade } from "../lib/backtest/engine";
 import { getRunBars } from "../lib/backtest/runner";
 
 // Same as the charts: intraday times are drawn on the local clock.
 const toLocal = (t: number) => (t - new Date(t * 1000).getTimezoneOffset() * 60) as UTCTimestamp;
-const REASON: Record<Trade["exitReason"], string> = { signal: "señal", stop: "stop", target: "objetivo", end: "fin del periodo" };
+const REASON: Record<Trade["exitReason"], string> = {
+  signal: "señal", stop: "stop", breakeven: "break-even (SL en la entrada)", target: "objetivo", end: "fin del periodo",
+};
 
 const when = (t: number) => {
   const d = new Date(t * 1000);
@@ -57,8 +61,21 @@ export default function BacktestTradeChart({ symbol, trade, n, onClose }: { symb
     });
     const up = "#00c853";
     const down = "#ff3d3d";
+    // Keep the stop and target lines in view even when price never got near them.
+    const levels = [trade.stopPrice, trade.targetPrice].filter((v): v is number => v != null);
     const series = chart.addSeries(CandlestickSeries, {
       upColor: up, downColor: down, borderUpColor: up, borderDownColor: down, wickUpColor: up, wickDownColor: down,
+      autoscaleInfoProvider: (original: () => { priceRange: { minValue: number; maxValue: number } } | null) => {
+        const r = original();
+        if (!r || levels.length === 0) return r;
+        return {
+          ...r,
+          priceRange: {
+            minValue: Math.min(r.priceRange.minValue, ...levels),
+            maxValue: Math.max(r.priceRange.maxValue, ...levels),
+          },
+        };
+      },
     });
     series.setData(slice.map((c) => ({ time: toLocal(c.time), open: c.open, high: c.high, low: c.low, close: c.close })));
 
@@ -68,7 +85,18 @@ export default function BacktestTradeChart({ symbol, trade, n, onClose }: { symb
     series.createPriceLine({
       price: trade.exitPrice, color: win ? up : down, lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: "Salida",
     });
-    createSeriesMarkers(series, [
+    if (trade.stopPrice != null) {
+      series.createPriceLine({ price: trade.stopPrice, color: down, lineWidth: 2, lineStyle: LineStyle.Solid, axisLabelVisible: true, title: "SL" });
+    }
+    if (trade.targetPrice != null) {
+      series.createPriceLine({ price: trade.targetPrice, color: up, lineWidth: 2, lineStyle: LineStyle.Solid, axisLabelVisible: true, title: "TP" });
+    }
+    const beMarker =
+      trade.breakEvenTime != null
+        ? [{ time: toLocal(trade.breakEvenTime), position: "inBar" as const, shape: "square" as const, color: "#ffd54f", text: "BE" }]
+        : [];
+    const markers: SeriesMarker<Time>[] = [
+      ...beMarker,
       {
         time: toLocal(bars[a].time),
         position: long ? "belowBar" : "aboveBar",
@@ -83,7 +111,9 @@ export default function BacktestTradeChart({ symbol, trade, n, onClose }: { symb
         color: win ? up : down,
         text: `Salida ${fmt(trade.exitPrice)}`,
       },
-    ]);
+    ];
+    // Markers must be in time order.
+    createSeriesMarkers(series, markers.sort((x, y) => (x.time as number) - (y.time as number)));
     chart.timeScale().fitContent();
     return () => chart.remove();
   }, [bars, trade]);
@@ -107,6 +137,12 @@ export default function BacktestTradeChart({ symbol, trade, n, onClose }: { symb
           <span>Abrió: <b>{when(trade.entryTime)}</b> a {fmt(trade.entryPrice)}</span>
           <span>Cerró: <b>{when(trade.exitTime)}</b> a {fmt(trade.exitPrice)}</span>
           <span className="dim">{trade.bars} velas · cierre por {REASON[trade.exitReason]}</span>
+          {trade.breakEvenTime != null && <span className="text-[#ffd54f]">BE activado: {when(trade.breakEvenTime)}</span>}
+          <span>
+            <span className="down">SL {trade.stopPrice != null ? `${fmt(trade.stopPrice)} (${fmt(Math.abs(trade.entryPrice - trade.stopPrice))} pts)` : "—"}</span>
+            {" · "}
+            <span className="up">TP {trade.targetPrice != null ? `${fmt(trade.targetPrice)} (${fmt(Math.abs(trade.targetPrice - trade.entryPrice))} pts)` : "—"}</span>
+          </span>
         </div>
         {bars?.length ? (
           <div ref={ref} className="flex-1 min-h-0" />
