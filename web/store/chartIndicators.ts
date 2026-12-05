@@ -76,6 +76,10 @@ export type SignalSettings = {
   historyCount: number;
   buyColor: string;
   sellColor: string;
+  /** Play a short tone when a new signal appears. */
+  sound: boolean;
+  /** Tone volume, 0–100. */
+  soundVolume: number;
 };
 
 export const DEFAULT_SIGNALS: SignalSettings = {
@@ -87,6 +91,8 @@ export const DEFAULT_SIGNALS: SignalSettings = {
   historyCount: 2,
   buyColor: "#00e676",
   sellColor: "#ff1744",
+  sound: true,
+  soundVolume: 50,
 };
 
 type Stored = Partial<{ [K in OscKey]: Partial<OscSettings[K]> }>;

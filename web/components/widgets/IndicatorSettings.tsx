@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { playSignalSound } from "../../lib/signalSound";
 import {
   OSCILLATORS, SIGNAL_SOURCES, STOCHS, isStoch, useChartIndicators,
   type BollSettings, type OscKey, type OscSettings, type SignalSettings,
@@ -200,12 +201,37 @@ export function SignalSettingsPanel({ widgetId, settings, active, onClose }: {
       />
       <ColorField label="Buy arrow" value={settings.buyColor} onChange={(buyColor) => update(widgetId, { buyColor })} />
       <ColorField label="Sell arrow" value={settings.sellColor} onChange={(sellColor) => update(widgetId, { sellColor })} />
+      <label className="flex items-center justify-between gap-3">
+        <span className="dim">Sound on new signal</span>
+        <input
+          type="checkbox"
+          checked={settings.sound}
+          onChange={(e) => update(widgetId, { sound: e.target.checked })}
+          style={{ padding: 0 }}
+        />
+      </label>
+      <NumField
+        label="Volume (%)"
+        value={settings.soundVolume}
+        min={0}
+        max={100}
+        step={5}
+        onChange={(soundVolume) => update(widgetId, { soundVolume })}
+      />
+      <div className="flex items-center justify-between gap-3">
+        <span className="dim">Test</span>
+        <span className="flex gap-1">
+          <button className="term-btn" onClick={() => playSignalSound("buy", settings.soundVolume / 100)}>▲ Buy</button>
+          <button className="term-btn" onClick={() => playSignalSound("sell", settings.soundVolume / 100)}>▼ Sell</button>
+        </span>
+      </div>
       <p className="dim text-[10px] leading-snug">
         BUY ▲ when at least “Min. in zone” of the voting oscillators are oversold (RSI and %K at or below each
         one&apos;s oversold level — or were, within the last “Zone memory” bars) and the confirming stochastic
         has %K above %D. SELL ▼ is the mirror image
         (overbought, %K below %D). Only the first bar of each setup is marked; of the history, only the last
-        “Past signals shown” are drawn, and every new one is added as it happens. Hover an arrow for the values.
+        “Past signals shown” are drawn, and every new one is added as it happens (with a rising tone for BUY,
+        a falling one for SELL, if sound is on). Hover an arrow for the values.
       </p>
       <button className="term-btn self-start mt-1" onClick={() => reset(widgetId)}>
         Reset defaults

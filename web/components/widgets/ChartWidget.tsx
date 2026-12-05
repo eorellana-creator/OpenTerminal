@@ -28,6 +28,7 @@ import {
   useSignalSettings, useBollSettings, type OscKey,
 } from "../../store/chartIndicators";
 import type { Signal } from "../../lib/signals";
+import { playSignalSound } from "../../lib/signalSound";
 import IndicatorSettings, { BollSettingsPanel, SignalSettingsPanel } from "./IndicatorSettings";
 
 const RANGES = ["1D", "5D", "1M", "2M", "6M", "YTD", "1Y", "5Y", "MAX"] as const;
@@ -245,6 +246,31 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
     return [...(sigCfg.historyCount > 0 ? past.slice(-sigCfg.historyCount) : []), ...fresh];
   }, [signals, baseline, viewKey, sigCfg.historyCount]);
   const signalByTime = useMemo(() => new Map(shownSignals.map((sg) => [sg.time, sg])), [shownSignals]);
+
+  // Sound a tone for each signal that appears while the chart is open. Whatever
+  // is already there when the chart, its bar size or the signal settings change
+  // is taken as known, so loading or tweaking never beeps. Each signal sounds
+  // once, even if the still-forming bar makes it flicker.
+  const announced = useRef<{ key: string; seen: Set<string> } | null>(null);
+  useEffect(() => {
+    if (!baseline || baseline.key !== viewKey || !signalSpec) return;
+    const key = `${viewKey}|${sigKey}`;
+    const ids = (list: Signal[]) => list.map((sg) => `${sg.time}:${sg.side}`);
+    if (announced.current?.key !== key) {
+      announced.current = { key, seen: new Set(ids(signals)) };
+      return;
+    }
+    const seen = announced.current.seen;
+    let newest: Signal | null = null;
+    for (const sg of signals) {
+      const id = `${sg.time}:${sg.side}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      if (!newest || sg.time >= newest.time) newest = sg;
+    }
+    if (newest && sigCfg.sound) playSignalSound(newest.side, sigCfg.soundVolume / 100);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- sigKey captures sigCfg
+  }, [signals, baseline, viewKey, sigKey, signalSpec]);
 
   const indicatorRows = useMemo(() => {
     if (!legend) return [];
