@@ -52,7 +52,7 @@ export function NumField({ label, value, min, max, step = 1, hint, onChange }: {
   );
 }
 
-function ColorField({ label, value, onChange }: { label: string; value: string; onChange: (c: string) => void }) {
+export function ColorField({ label, value, onChange }: { label: string; value: string; onChange: (c: string) => void }) {
   return (
     <label className="flex items-center justify-between gap-3">
       <span className="dim">{label}</span>
@@ -69,7 +69,7 @@ function ColorField({ label, value, onChange }: { label: string; value: string; 
 }
 
 /** Floating settings panel: closes on outside click or Escape. */
-function Popover({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
+export function Popover({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const onDown = (e: MouseEvent) => {

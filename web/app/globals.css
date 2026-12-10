@@ -168,6 +168,31 @@ button.term-btn.active {
   color: var(--amber);
 }
 
+/* Drawing tools strip on the left edge of charts. */
+button.draw-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  color: var(--text-dim);
+  border: 1px solid transparent;
+  border-radius: 3px;
+  cursor: pointer;
+}
+button.draw-btn:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--panel-2);
+}
+button.draw-btn.active {
+  color: var(--amber);
+  border-color: var(--amber);
+}
+button.draw-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
 .react-grid-item.react-grid-placeholder {
   background: var(--amber-dim) !important;
   opacity: 0.2;
