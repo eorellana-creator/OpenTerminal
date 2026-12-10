@@ -310,7 +310,101 @@ export function startWeltradeFeed(): () => void {
       busy = false;
     }
   }, MIN_GAP_MS);
-  return () => clearInterval(timer);
+  const live = process.env.WELTRADE_LIVE === "off" ? null : setInterval(() => syncLive(), WS_SYNC_MS);
+  return () => {
+    clearInterval(timer);
+    if (live) clearInterval(live);
+    ws?.close();
+  };
+}
+
+// ---- live ticks ----
+//
+// Weltrade's own chart page streams prices over a websocket: one tick per
+// symbol about every second. Ticks are folded into the newest stored bar of
+// every open chart of that symbol, so the last candle moves in real time; the
+// scheduler's periodic refresh still overwrites those bars with Weltrade's own.
+
+const WS_URL = "wss://ws.weltradecharts.com:9443/ws";
+const WS_ORIGIN = "https://weltradecharts.com";
+const WS_SYNC_MS = 2_000;
+const WS_RETRY_MS = 5_000;
+
+let ws: WebSocket | null = null;
+let wsOpen = false;
+let wsSubscribed = new Set<string>();
+let wsRetryAt = 0;
+/** When the last tick arrived (ms), for the UI. */
+let lastTickAt: number | null = null;
+
+/** Fold one tick (bid `price` at `timeMs`) into the newest stored bar of each open chart of `symbol`. */
+export function applyTick(symbol: string, timeMs: number, price: number, now = Date.now()) {
+  if (!Number.isFinite(price) || !Number.isFinite(timeMs)) return;
+  const t = Math.floor(timeMs / 1000);
+  for (const f of feeds.values()) {
+    if (f.symbol !== symbol || f.hi === null || now - f.lastSeen >= WATCH_MS) continue;
+    const last = (selectLast.all(symbol, f.tf, 1) as Candle[])[0];
+    if (!last || t < last.time) continue;
+    const sec = TIMEFRAME_SECONDS[f.tf];
+    if (t < last.time + sec) {
+      if (price === last.close && price <= last.high && price >= last.low) continue;
+      upsertBar.run(symbol, f.tf, last.time, last.open, Math.max(last.high, price), Math.min(last.low, price), price);
+    } else {
+      // A new bar, aligned on the stored ones (Weltrade's daily/weekly bars aren't epoch-aligned).
+      const time = last.time + Math.floor((t - last.time) / sec) * sec;
+      upsertBar.run(symbol, f.tf, time, price, price, price, price);
+    }
+  }
+}
+
+/** Keep the websocket subscribed to the symbols of the open charts (connect / close as needed). */
+function syncLive(now = Date.now()) {
+  const want = new Set([...feeds.values()].filter((f) => now - f.lastSeen < WATCH_MS).map((f) => f.symbol));
+  if (want.size === 0) {
+    if (ws) ws.close();
+    return;
+  }
+  if (!ws) {
+    if (now < wsRetryAt || typeof WebSocket === "undefined") return;
+    connectLive();
+    return;
+  }
+  if (!wsOpen) return;
+  const add = [...want].filter((s) => !wsSubscribed.has(s));
+  const drop = [...wsSubscribed].filter((s) => !want.has(s));
+  if (add.length) ws.send(JSON.stringify({ event: "s", data: add }));
+  if (drop.length) ws.send(JSON.stringify({ event: "u", data: drop }));
+  wsSubscribed = want;
+}
+
+function connectLive() {
+  // Node's WebSocket accepts headers as a non-standard option; the feed refuses connections without its Origin.
+  const sock = new WebSocket(WS_URL, { headers: { Origin: WS_ORIGIN } } as unknown as string[]);
+  ws = sock;
+  wsOpen = false;
+  wsSubscribed = new Set();
+  sock.onopen = () => {
+    wsOpen = true;
+    syncLive();
+  };
+  sock.onmessage = (m) => {
+    try {
+      const msg = JSON.parse(String(m.data)) as { event?: string; data?: { s?: string; t?: number; b?: number } };
+      if (msg.event !== "t" || !msg.data?.s) return;
+      lastTickAt = Date.now();
+      applyTick(msg.data.s, Number(msg.data.t), Number(msg.data.b));
+    } catch {
+      /* ignore malformed messages */
+    }
+  };
+  sock.onerror = () => {};
+  sock.onclose = () => {
+    if (ws === sock) {
+      ws = null;
+      wsOpen = false;
+      wsRetryAt = Date.now() + WS_RETRY_MS;
+    }
+  };
 }
 
 /** Mark a chart as open (and how far back it wants); waits briefly for its first data. */
@@ -397,6 +491,8 @@ export function weltradeStatus(symbol?: string) {
     blockedUntil: blockedUntil > now ? blockedUntil : null,
     openCharts: new Set(watched.map((f) => `${f.symbol}|${f.tf}`)).size,
     secondsPerRequest: MIN_GAP_MS / 1000,
+    /** Ticks are streaming in (the last candle moves every second). */
+    live: wsOpen && lastTickAt !== null && now - lastTickAt < 10_000,
     error: lastError,
   };
 }

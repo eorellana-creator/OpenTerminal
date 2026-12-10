@@ -150,3 +150,30 @@ describe("weltrade scheduler", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("weltrade live ticks", () => {
+  it("moves the newest bar of each open chart and starts a new bar on the next interval", async () => {
+    vi.useFakeTimers({ now: NOW * 1000, toFake: ["Date"] });
+    vi.stubGlobal("fetch", fakeFeed(NOW - 100 * BAR, () => NOW));
+    const symbol = `GainX-${sym}`;
+    const tail = wt.weltradeTail(symbol, "5m", 3, 5_000);
+    await wt.tick(Date.now());
+    expect((await tail).at(-1)).toMatchObject({ time: NOW, open: 1, high: 2, low: 0.5, close: 1.5 });
+
+    // Inside the last bar: high/low/close follow the price.
+    wt.applyTick(symbol, (NOW + 10) * 1000, 3);
+    wt.applyTick(symbol, (NOW + 20) * 1000, 0.2);
+    let last = wt.weltradeStored(symbol, "5m", NOW).at(-1);
+    expect(last).toMatchObject({ time: NOW, open: 1, high: 3, low: 0.2, close: 0.2 });
+
+    // Past it: a new bar opens at the tick's price, aligned on the stored bars.
+    wt.applyTick(symbol, (NOW + BAR + 7) * 1000, 1.1);
+    last = wt.weltradeStored(symbol, "5m", NOW).at(-1);
+    expect(last).toMatchObject({ time: NOW + BAR, open: 1.1, high: 1.1, low: 1.1, close: 1.1 });
+
+    // Stale ticks and symbols with no open chart are ignored.
+    wt.applyTick(symbol, (NOW - BAR) * 1000, 99);
+    wt.applyTick(`Other-${sym}`, (NOW + 10) * 1000, 99);
+    expect(wt.weltradeStored(symbol, "5m", NOW - BAR).every((b) => b.high < 99)).toBe(true);
+  });
+});

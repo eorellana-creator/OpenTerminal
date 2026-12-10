@@ -142,8 +142,8 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
     queryKey: ["history", source, symbol, timeframe],
     queryFn: () => apiGet<Candle[]>(`${historyUrl}?interval=${timeframe}`),
     enabled: !!timeframe,
-    // (Weltrade: a read of stored bars; the server refreshes them at its own pace.)
-    refetchInterval: source === "weltrade" ? 3_000 : 5_000,
+    // (Weltrade: a cheap read of stored bars, whose last one the server moves with every live tick.)
+    refetchInterval: source === "weltrade" ? 1_000 : 5_000,
   });
   const rawCandles = useMemo(
     () => (timeframe && baseCandles && liveTail ? mergeTail(baseCandles, liveTail) : baseCandles),
@@ -453,6 +453,18 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
 
     let syncedVersion = -1;
     let prevLen = 0;
+    /** Bar times as last handed to the chart, index for index. */
+    const drawn: number[] = [];
+    /**
+     * Whether bars from `from` on can be drawn with update(): every bar the chart
+     * already has there must keep its time (update() can replace a bar but not
+     * insert one before the last — which happens while older history backfills).
+     */
+    const canUpdate = (cs: Candle[], from: number) => {
+      if (drawn.length !== prevLen) return false;
+      for (let i = from; i < prevLen; i++) if (cs[i].time !== drawn[i]) return false;
+      return prevLen === 0 || from < prevLen || cs[from].time > drawn[prevLen - 1];
+    };
 
     const sync = () => {
       const { snap: sn, signals: sigs, formingTime: forming, sigCfg: cfg } = dataRef.current;
@@ -469,26 +481,38 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
 
         // A normal refresh only touches the newest bars: update just those
         // instead of handing the chart every bar of every series again.
-        const incremental = syncedVersion === sn.version - 1 && n >= prevLen && sn.from >= Math.max(1, prevLen - 50);
+        const incremental =
+          syncedVersion === sn.version - 1 && n >= prevLen && sn.from >= Math.max(1, prevLen - 50) && canUpdate(cs, sn.from);
+        let full = !incremental;
         if (incremental) {
-          for (let i = sn.from; i < n; i++) {
-            const c = cs[i];
-            // bars before the last one drawn are corrections of history
-            const historical = i < prevLen - 1;
-            main.update(barPoint(c), historical);
-            vol.update(volPoint(c), historical);
-            for (const [series, name] of lines) {
-              const v = sn.series[name]?.[i];
-              if (v !== undefined && !Number.isNaN(v)) series.update(linePoint(c.time, v), historical);
+          try {
+            for (let i = sn.from; i < n; i++) {
+              const c = cs[i];
+              // bars before the last one drawn are corrections of history
+              const historical = i < prevLen - 1;
+              main.update(barPoint(c), historical);
+              vol.update(volPoint(c), historical);
+              for (const [series, name] of lines) {
+                const v = sn.series[name]?.[i];
+                if (v !== undefined && !Number.isNaN(v)) series.update(linePoint(c.time, v), historical);
+              }
+              const h = sn.series.MACD_H?.[i];
+              if (macdHist && h !== undefined && !Number.isNaN(h)) macdHist.update(histPoint(c.time, h), historical);
             }
-            const h = sn.series.MACD_H?.[i];
-            if (macdHist && h !== undefined && !Number.isNaN(h)) macdHist.update(histPoint(c.time, h), historical);
+            drawn.length = sn.from;
+            for (let i = sn.from; i < n; i++) drawn.push(cs[i].time);
+          } catch {
+            // Out of step with what the chart holds: redraw everything instead.
+            full = true;
           }
-        } else {
+        }
+        if (full) {
           main.setData(cs.map(barPoint));
           vol.setData(cs.map(volPoint));
           for (const [series, name] of lines) series.setData(points(cs, sn.series[name], linePoint));
           macdHist?.setData(points(cs, sn.series.MACD_H, histPoint));
+          drawn.length = 0;
+          for (const c of cs) drawn.push(c.time);
         }
         syncedVersion = sn.version;
         if (pinned) timeScale.setVisibleRange(visible!);

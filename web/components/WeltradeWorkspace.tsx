@@ -19,6 +19,7 @@ type FeedStatus = {
   blockedUntil: number | null;
   openCharts: number;
   secondsPerRequest: number;
+  live?: boolean;
 };
 
 /** "hace 12 s" / "hace 3 min" */
@@ -48,6 +49,13 @@ function Freshness({ symbol }: { symbol: string }) {
   if (!data) return null;
   if (data.blockedUntil && data.blockedUntil > now) {
     return <span className="down normal-case tracking-normal font-normal">Weltrade en pausa · {Math.ceil((data.blockedUntil - now) / 1000)} s</span>;
+  }
+  if (data.live) {
+    return (
+      <span className="up normal-case tracking-normal font-normal" title="La última vela se mueve con cada tick de Weltrade (≈1 por segundo); las velas completas se corrigen con su historial cada pocos segundos.">
+        ● en vivo{data.loadingHistory && " · cargando historial…"}
+      </span>
+    );
   }
   const every = Math.max(1, data.openCharts) * data.secondsPerRequest;
   return (
