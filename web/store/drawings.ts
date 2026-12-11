@@ -25,15 +25,22 @@ export type FibStyle = {
   lineWidth: number;
 };
 
-export type PositionStyle = {
-  accountSize: number;
-  /** Risked share of the account, in %. */
+/** Account and risk per trade: shared by every position on every chart and window. */
+export type Account = {
+  size: number;
+  /** Risked share of the account per position, in %. */
   riskPct: number;
+};
+
+export const DEFAULT_ACCOUNT: Account = { size: 1000, riskPct: 1 };
+
+export type PositionStyle = {
   profitColor: string;
   stopColor: string;
   /** Box fill opacity, 0–100. */
   opacity: number;
-  showLabels: boolean;
+  /** Keep the price / R:R labels on even when the position isn't selected or under the pointer. */
+  alwaysLabels: boolean;
 };
 
 export type LineStyle = {
@@ -96,12 +103,10 @@ export const DEFAULT_FIB: FibStyle = {
 };
 
 export const DEFAULT_POSITION: PositionStyle = {
-  accountSize: 1000,
-  riskPct: 1,
   profitColor: "#089981",
   stopColor: "#f23645",
   opacity: 22,
-  showLabels: true,
+  alwaysLabels: false,
 };
 
 export const DEFAULT_LINE: LineStyle = {
@@ -121,6 +126,8 @@ type DrawingsState = {
   /** Charts whose drawings are hidden. */
   hidden: Record<string, boolean>;
   defaults: Defaults;
+  account: Account;
+  setAccount: (patch: Partial<Account>) => void;
   add: (key: string, d: Drawing) => void;
   update: (key: string, id: string, patch: Partial<Drawing>) => void;
   remove: (key: string, id: string) => void;
@@ -135,6 +142,8 @@ export const useDrawings = create<DrawingsState>()(
       byKey: {},
       hidden: {},
       defaults: { fib: DEFAULT_FIB, position: DEFAULT_POSITION, line: DEFAULT_LINE },
+      account: DEFAULT_ACCOUNT,
+      setAccount: (patch) => set((s) => ({ account: { ...s.account, ...patch } })),
       add: (key, d) => set((s) => ({ byKey: { ...s.byKey, [key]: [...(s.byKey[key] ?? []), d] } })),
       update: (key, id, patch) =>
         set((s) => ({
@@ -153,9 +162,15 @@ export const useDrawings = create<DrawingsState>()(
       // fill in style fields added after a drawing/default was saved
       merge: (persisted, current) => {
         const p = (persisted ?? {}) as Partial<DrawingsState>;
+        // account and risk used to be saved with the position defaults
+        const old = p.defaults?.position as { accountSize?: number; riskPct?: number } | undefined;
         return {
           ...current,
           ...p,
+          account: p.account ?? {
+            size: old?.accountSize ?? DEFAULT_ACCOUNT.size,
+            riskPct: old?.riskPct ?? DEFAULT_ACCOUNT.riskPct,
+          },
           defaults: {
             fib: { ...DEFAULT_FIB, ...p.defaults?.fib },
             position: { ...DEFAULT_POSITION, ...p.defaults?.position },

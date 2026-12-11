@@ -141,6 +141,7 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
   const drawings = useChartDrawings(chartKey);
   const drawingsHidden = useDrawings((s) => !!s.hidden[chartKey]);
   const drawingDefaults = useDrawings((s) => s.defaults);
+  const account = useDrawings((s) => s.account);
   const addDrawing = useDrawings((s) => s.add);
   const updateDrawing = useDrawings((s) => s.update);
   const removeDrawing = useDrawings((s) => s.remove);
@@ -356,7 +357,7 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
   // What the drawing controller reads (always the latest), and what it can do.
   const drawCtxRef = useRef<DrawingContext | null>(null);
   drawCtxRef.current = {
-    drawings, tool, selected: selectedDrawing, hidden: drawingsHidden, defaults: drawingDefaults,
+    drawings, tool, selected: selectedDrawing, hidden: drawingsHidden, defaults: drawingDefaults, account,
     candles: snap?.candles ?? [],
     toReal: intraday ? fromLocalTime : (t) => t,
     toChart: intraday ? toLocalTime : (t) => t,
@@ -673,7 +674,7 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
 
   useEffect(() => {
     drawingCtl.current?.refresh();
-  }, [drawings, selectedDrawing, tool, drawingsHidden]);
+  }, [drawings, selectedDrawing, tool, drawingsHidden, account]);
 
   // Another symbol: nothing of the old one stays selected or half-placed.
   useEffect(() => {

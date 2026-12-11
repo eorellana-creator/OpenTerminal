@@ -2,7 +2,7 @@ import type { IChartApi, ISeriesApi, SeriesType } from "lightweight-charts";
 import type { Candle } from "./api";
 import { DrawingsPrimitive, hitTest, type Coords, type Hit } from "./drawings";
 import {
-  newId, type Drawing, type FibStyle, type LineStyle, type PositionStyle, type Pt, type Tool,
+  newId, type Account, type Drawing, type FibStyle, type LineStyle, type PositionStyle, type Pt, type Tool,
 } from "../store/drawings";
 
 /** What the controller reads from the chart widget, always the latest values. */
@@ -12,6 +12,7 @@ export type DrawingContext = {
   selected: string | null;
   hidden: boolean;
   defaults: { fib: FibStyle; position: PositionStyle; line: LineStyle };
+  account: Account;
   /** Bars on the chart, with chart (display) times. */
   candles: Candle[];
   /** Chart time → real UTC seconds, and back (intraday charts show local wall-clock time). */
@@ -51,6 +52,8 @@ export class DrawingController {
   /** First point of a two-point drawing being placed. */
   private pending: { tool: Tool; p1: Pt; x: number; y: number } | null = null;
   private drag: { hit: Hit; orig: Drawing; x: number; y: number; moved: boolean } | null = null;
+  /** Drawing under the pointer (its labels show while hovered). */
+  private hovered: string | null = null;
   /** Whether the last press was in this chart (keyboard shortcuts apply to it). */
   private focused = false;
   private readonly cleanup: Array<() => void> = [];
@@ -66,6 +69,7 @@ export class DrawingController {
     series.attachPrimitive(this.primitive);
     this.listen(el, "mousedown", (e) => this.onDown(e as MouseEvent), true);
     this.listen(el, "mousemove", (e) => this.onHover(e as MouseEvent));
+    this.listen(el, "mouseleave", () => this.setHovered(null));
     this.listen(el, "dblclick", (e) => this.onDblClick(e as MouseEvent), true);
     this.listen(window, "mousemove", (e) => this.onMove(e as MouseEvent));
     this.listen(window, "mouseup", (e) => this.onUp(e as MouseEvent));
@@ -88,8 +92,14 @@ export class DrawingController {
       this.pending = null;
       this.preview = null;
     }
-    this.primitive.set({ drawings: c.drawings, preview: this.preview, selected: c.selected, hidden: c.hidden });
+    this.primitive.set({ drawings: c.drawings, preview: this.preview, selected: c.selected, hovered: this.hovered, hidden: c.hidden });
     this.el.style.cursor = c.tool ? "crosshair" : "";
+  }
+
+  private setHovered(id: string | null) {
+    if (id === this.hovered) return;
+    this.hovered = id;
+    this.refresh();
   }
 
   // --- geometry -----------------------------------------------------------
@@ -148,6 +158,7 @@ export class DrawingController {
       h: this.chart.panes()[0]?.getHeight() ?? 0,
       fmtPrice: c.fmtPrice,
       fmtTime: c.fmtTime,
+      account: c.account,
     };
   }
 
@@ -320,6 +331,7 @@ export class DrawingController {
     }
     const coords = this.coords();
     const hit = pos && coords && !c.hidden ? hitTest(coords, c.drawings, pos.x, pos.y, c.selected) : null;
+    this.setHovered(hit?.id ?? null);
     this.el.style.cursor = !hit ? "" : hit.part === "body" ? "move" : hit.part === "end" ? "ew-resize" : "pointer";
   }
 

@@ -1,6 +1,6 @@
 import type { IPrimitivePaneRenderer, IPrimitivePaneView, ISeriesPrimitive, SeriesAttachedParameter, Time } from "lightweight-charts";
 import type {
-  Drawing, FibDrawing, LineDash, LineStyle, PositionDrawing, Pt,
+  Account, Drawing, FibDrawing, LineDash, LineStyle, PositionDrawing, Pt,
 } from "../store/drawings";
 
 type Target = Parameters<IPrimitivePaneRenderer["draw"]>[0];
@@ -14,6 +14,7 @@ export type Coords = {
   h: number;
   fmtPrice: (p: number) => string;
   fmtTime: (t: number) => string;
+  account: Account;
 };
 
 /** Which part of a drawing is under the pointer: a handle to drag, or the body to move it whole. */
@@ -42,11 +43,11 @@ export function fibLevels(d: FibDrawing) {
     .sort((x, y) => x.value - y.value);
 }
 
-/** Risk/reward figures of a long or short position. */
-export function positionStats(d: PositionDrawing) {
+/** Risk/reward figures of a long or short position, sized to risk `account.riskPct` of the account. */
+export function positionStats(d: PositionDrawing, account: Account) {
   const risk = Math.abs(d.entry - d.stop);
   const reward = Math.abs(d.target - d.entry);
-  const riskAmount = (d.style.accountSize * d.style.riskPct) / 100;
+  const riskAmount = (account.size * account.riskPct) / 100;
   const qty = risk > 0 ? riskAmount / risk : 0;
   return {
     risk, reward, riskAmount, qty,
@@ -262,11 +263,12 @@ function drawFib(ctx: Ctx, c: Coords, d: FibDrawing, selected: boolean) {
   }
 }
 
-function drawPosition(ctx: Ctx, c: Coords, d: PositionDrawing, selected: boolean) {
+/** `hovered`: under the pointer — labels show then too, handles only when selected. */
+function drawPosition(ctx: Ctx, c: Coords, d: PositionDrawing, selected: boolean, hovered: boolean) {
   const b = positionBox(c, d);
   if (!b) return;
   const s = d.style;
-  const st = positionStats(d);
+  const st = positionStats(d, c.account);
   const w = b.x2 - b.x1;
   ctx.fillStyle = withAlpha(s.profitColor, s.opacity / 100);
   ctx.fillRect(b.x1, Math.min(b.yE, b.yT), w, Math.abs(b.yT - b.yE));
@@ -275,7 +277,7 @@ function drawPosition(ctx: Ctx, c: Coords, d: PositionDrawing, selected: boolean
   const yE = Math.round(b.yE) + 0.5;
   strokeLine(ctx, b.x1, yE, b.x2, yE, { color: "#9598a1", width: 1, dash: "solid" });
 
-  if (s.showLabels || selected) {
+  if (s.alwaysLabels || selected || hovered) {
     const mid = b.x1 + w / 2;
     const up = (y: number) => y < b.yE;
     const tY = up(b.yT) ? Math.min(b.yT, b.yE) - 10 : Math.max(b.yT, b.yE) + 10;
@@ -339,9 +341,9 @@ function drawLine(ctx: Ctx, c: Coords, d: Drawing, selected: boolean) {
   }
 }
 
-export function drawOne(ctx: Ctx, c: Coords, d: Drawing, selected: boolean) {
+export function drawOne(ctx: Ctx, c: Coords, d: Drawing, selected: boolean, hovered = false) {
   if (d.kind === "fib") drawFib(ctx, c, d, selected);
-  else if (d.kind === "long" || d.kind === "short") drawPosition(ctx, c, d, selected);
+  else if (d.kind === "long" || d.kind === "short") drawPosition(ctx, c, d, selected, hovered);
   else drawLine(ctx, c, d, selected);
 }
 
@@ -351,6 +353,7 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
   private drawings: Drawing[] = [];
   private preview: Drawing | null = null;
   private selected: string | null = null;
+  private hovered: string | null = null;
   private hidden = false;
   private readonly view: IPrimitivePaneView;
 
@@ -372,10 +375,11 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
     return [this.view];
   }
 
-  set(state: { drawings: Drawing[]; preview: Drawing | null; selected: string | null; hidden: boolean }) {
+  set(state: { drawings: Drawing[]; preview: Drawing | null; selected: string | null; hovered: string | null; hidden: boolean }) {
     this.drawings = state.drawings;
     this.preview = state.preview;
     this.selected = state.selected;
+    this.hovered = state.hovered;
     this.hidden = state.hidden;
     this.requestUpdate?.();
   }
@@ -390,7 +394,7 @@ export class DrawingsPrimitive implements ISeriesPrimitive<Time> {
         for (const d of this.drawings) {
           // the one being dragged is drawn from the preview instead
           if (this.preview && d.id === this.preview.id) continue;
-          drawOne(ctx, c, d, d.id === this.selected);
+          drawOne(ctx, c, d, d.id === this.selected, d.id === this.hovered);
         }
       }
       if (this.preview) drawOne(ctx, c, this.preview, true);

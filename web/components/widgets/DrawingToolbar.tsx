@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { fmt } from "../../lib/api";
 import { positionStats } from "../../lib/drawings";
 import {
   DEFAULT_FIB, DEFAULT_LINE, DEFAULT_POSITION, useDrawings,
@@ -240,24 +239,39 @@ export function DrawingToolbar({ chartKey, tool, onTool, selected, onSelect, onS
 
 // --- settings -----------------------------------------------------------------
 
-/** Free-typed price; commits any finite number. */
-function PriceField({ label, value, onChange, hint }: { label: string; value: number; onChange: (n: number) => void; hint?: string }) {
-  const [draft, setDraft] = useState(String(value));
-  useEffect(() => setDraft(String(Number(value.toFixed(6)))), [value]);
+/**
+ * Free-typed number; commits any finite one (positive only with `positive`).
+ * Shown with `digits` decimals, but left alone while being typed in, so values
+ * it changes elsewhere don't rewrite what you're typing.
+ */
+function PriceField({ label, value, onChange, hint, digits = 6, positive = false, className = "" }: {
+  label: string; value: number; onChange: (n: number) => void; hint?: string; digits?: number; positive?: boolean; className?: string;
+}) {
+  const show = (v: number) => (Number.isFinite(v) ? String(Number(v.toFixed(digits))) : "");
+  const [draft, setDraft] = useState(show(value));
+  const editing = useRef(false);
+  useEffect(() => {
+    if (!editing.current) setDraft(show(value));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- show depends only on digits
+  }, [value, digits]);
   return (
     <label className="flex items-center justify-between gap-3">
       <span className={hint ? "dim cursor-help underline decoration-dotted underline-offset-2" : "dim"} title={hint}>{label}</span>
       <input
         type="number"
-        className="w-24 shrink-0 text-right"
+        className={`w-24 shrink-0 text-right ${className}`}
         value={draft}
         step="any"
+        onFocus={() => (editing.current = true)}
         onChange={(e) => {
           setDraft(e.target.value);
           const n = Number(e.target.value);
-          if (e.target.value !== "" && Number.isFinite(n)) onChange(n);
+          if (e.target.value !== "" && Number.isFinite(n) && (!positive || n > 0)) onChange(n);
         }}
-        onBlur={() => setDraft(String(Number(value.toFixed(6))))}
+        onBlur={() => {
+          editing.current = false;
+          setDraft(show(value));
+        }}
       />
     </label>
   );
@@ -341,8 +355,14 @@ function FibSettings({ d, set }: { d: FibDrawing; set: (p: Partial<FibDrawing>) 
 function PositionSettings({ d, set }: { d: PositionDrawing; set: (p: Partial<PositionDrawing>) => void }) {
   const s = d.style;
   const style = (patch: Partial<PositionDrawing["style"]>) => set({ style: { ...s, ...patch } });
-  const st = positionStats(d);
+  const account = useDrawings((st) => st.account);
+  const setAccount = useDrawings((st) => st.setAccount);
+  const st = positionStats(d, account);
   const up = d.kind === "long" ? 1 : -1;
+  // Target at `rr` times the stop distance (the stop stays put).
+  const setRR = (rr: number) => st.risk > 0 && set({ target: d.entry + up * rr * st.risk });
+  // Risk in money ⇄ risk % of the account (shared by every position).
+  const setRiskAmount = (amount: number) => account.size > 0 && setAccount({ riskPct: (amount / account.size) * 100 });
   return (
     <>
       <Section>Precios</Section>
@@ -362,19 +382,50 @@ function PositionSettings({ d, set }: { d: PositionDrawing; set: (p: Partial<Pos
         onChange={(pts) => set({ stop: d.entry - up * Math.abs(pts) })}
       />
       <Section>Riesgo</Section>
-      <PriceField label="Tamaño de cuenta" value={s.accountSize} onChange={(accountSize) => style({ accountSize: Math.max(0, accountSize) })} />
-      <PriceField label="Riesgo %" value={s.riskPct} onChange={(riskPct) => style({ riskPct: Math.max(0, riskPct) })} />
-      <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 dim">
-        <span>R:R</span><span className="text-right text-[var(--text)]">{fmt(st.rr, 2)}</span>
-        <span>Riesgo</span><span className="text-right down">-{fmt(st.riskAmount, 2)}</span>
-        <span>Beneficio</span><span className="text-right up">+{fmt(st.profitAmount, 2)}</span>
-        <span>Cantidad</span><span className="text-right text-[var(--text)]">{fmt(st.qty, st.qty < 10 ? 4 : 2)}</span>
-      </div>
+      <p className="dim text-[10px] leading-snug">
+        Cuenta, riesgo % y riesgo valen para todas las posiciones, en todos los gráficos y ventanas.
+      </p>
+      <PriceField label="Tamaño de cuenta" value={account.size} digits={2} positive onChange={(size) => setAccount({ size })} />
+      <PriceField label="Riesgo %" value={account.riskPct} digits={4} positive onChange={(riskPct) => setAccount({ riskPct })} />
+      <PriceField
+        label="Riesgo"
+        hint="Dinero que se pierde si salta el stop: cambia el riesgo % de la cuenta"
+        value={st.riskAmount}
+        digits={2}
+        positive
+        className="down"
+        onChange={setRiskAmount}
+      />
+      <PriceField
+        label="R:R"
+        hint="Beneficio / riesgo: mueve el objetivo, el stop se queda"
+        value={st.rr}
+        digits={2}
+        positive
+        onChange={setRR}
+      />
+      <PriceField
+        label="Beneficio"
+        hint="Dinero que se gana en el objetivo: mueve el objetivo con el mismo riesgo"
+        value={st.profitAmount}
+        digits={2}
+        positive
+        className="up"
+        onChange={(profit) => st.riskAmount > 0 && setRR(profit / st.riskAmount)}
+      />
+      <PriceField
+        label="Cantidad"
+        hint="Tamaño de la posición: con el mismo stop cambia el riesgo (y el riesgo % de la cuenta)"
+        value={st.qty}
+        digits={st.qty < 10 ? 4 : 2}
+        positive
+        onChange={(qty) => setRiskAmount(qty * st.risk)}
+      />
       <Section>Estilo</Section>
       <ColorField label="Color objetivo" value={s.profitColor} onChange={(profitColor) => style({ profitColor })} />
       <ColorField label="Color stop" value={s.stopColor} onChange={(stopColor) => style({ stopColor })} />
       <NumField label="Opacidad %" value={s.opacity} min={0} max={100} onChange={(opacity) => style({ opacity })} />
-      <Check label="Mostrar etiquetas" checked={s.showLabels} onChange={(showLabels) => style({ showLabels })} />
+      <Check label="Etiquetas siempre visibles" checked={!!s.alwaysLabels} onChange={(alwaysLabels) => style({ alwaysLabels })} />
     </>
   );
 }
