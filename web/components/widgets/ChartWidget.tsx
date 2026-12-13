@@ -30,9 +30,7 @@ import {
 import type { Signal } from "../../lib/signals";
 import { playSignalSound } from "../../lib/signalSound";
 import IndicatorSettings, { BollSettingsPanel, SignalSettingsPanel } from "./IndicatorSettings";
-import { DrawingController, type DrawingContext, type DrawingActions } from "../../lib/drawingController";
-import { useChartDrawings, useDrawings, type Tool } from "../../store/drawings";
-import { DrawingSettings, DrawingToolbar } from "./DrawingToolbar";
+import { useDrawingLayer } from "./useDrawingLayer";
 
 const RANGES = ["1D", "5D", "1M", "2M", "6M", "YTD", "1Y", "5Y", "MAX"] as const;
 // Explicit bar sizes; picking one overrides the range's automatic bar size.
@@ -66,6 +64,7 @@ type Indicator = (typeof INDICATORS)[number];
 
 const ts = (t: number) => t as UTCTimestamp;
 const EMPTY_SIGNALS: Signal[] = [];
+const EMPTY_CANDLES: Candle[] = [];
 
 // lightweight-charts renders timestamps as UTC. For intraday bars, shift them by
 // the viewer's UTC offset so the axis shows local clock time.
@@ -78,14 +77,6 @@ function mergeTail(base: Candle[], tail: Candle[]): Candle[] {
   while (cut > 0 && base[cut - 1].time >= first) cut--;
   return base.slice(0, cut).concat(tail);
 }
-
-/** Inverse of toLocalTime (exact except within an hour of a DST change). */
-const fromLocalTime = (t: number) => t + new Date(t * 1000).getTimezoneOffset() * 60;
-/** Price with as many decimals as its size calls for. */
-const fmtPriceAuto = (p: number) => {
-  const a = Math.abs(p);
-  return fmt(p, a >= 1000 ? 2 : a >= 10 ? 3 : a >= 1 ? 4 : 5);
-};
 
 const isIntraday = (cs: Candle[]) => cs.length > 1 && cs[1].time - cs[0].time < 86_400;
 
@@ -126,6 +117,17 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
   const active = useActiveIndicators(widget.id);
   const toggleActive = useChartIndicators((s) => s.toggleActive);
   const [legend, setLegend] = useState<Candle | null>(null);
+  // Indicator readings in the legend can cover the top of the chart; the user can fold them away.
+  const legendKey = `openterminal-legend-hidden:${widget.id}`;
+  const [indLegendHidden, setIndLegendHidden] = useState(false);
+  useEffect(() => {
+    setIndLegendHidden(localStorage.getItem(legendKey) === "1");
+  }, [legendKey]);
+  const toggleIndLegend = () =>
+    setIndLegendHidden((h) => {
+      localStorage.setItem(legendKey, h ? "0" : "1");
+      return !h;
+    });
   const [editing, setEditing] = useState<Editable | null>(null);
   const [sigTip, setSigTip] = useState<SignalTip | null>(null);
   const sigCfg = useSignalSettings(widget.id);
@@ -133,19 +135,6 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
   const boll = useBollSettings(widget.id);
   const updateOsc = useChartIndicators((s) => s.update);
   const containerRef = useRef<HTMLDivElement>(null);
-  // Drawings (Fibonacci, positions, lines) belong to the symbol, on every bar size.
-  const chartKey = `${source}:${symbol}`;
-  const [tool, setTool] = useState<Tool | null>(null);
-  const [selectedDrawing, setSelectedDrawing] = useState<string | null>(null);
-  const [drawingSettings, setDrawingSettings] = useState<string | null>(null);
-  const drawings = useChartDrawings(chartKey);
-  const drawingsHidden = useDrawings((s) => !!s.hidden[chartKey]);
-  const drawingDefaults = useDrawings((s) => s.defaults);
-  const account = useDrawings((s) => s.account);
-  const addDrawing = useDrawings((s) => s.add);
-  const updateDrawing = useDrawings((s) => s.update);
-  const removeDrawing = useDrawings((s) => s.remove);
-  const drawingCtl = useRef<DrawingController | null>(null);
   const countdownRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
 
@@ -354,29 +343,13 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
   dataRef.current = { snap, signals: shownSignals, signalByTime, barAt, formingTime, sigCfg, closesAt };
   const syncRef = useRef<(() => void) | null>(null);
 
-  // What the drawing controller reads (always the latest), and what it can do.
-  const drawCtxRef = useRef<DrawingContext | null>(null);
-  drawCtxRef.current = {
-    drawings, tool, selected: selectedDrawing, hidden: drawingsHidden, defaults: drawingDefaults, account,
-    candles: snap?.candles ?? [],
-    toReal: intraday ? fromLocalTime : (t) => t,
-    toChart: intraday ? toLocalTime : (t) => t,
-    fmtPrice: fmtPriceAuto,
-    fmtTime: (t) => fmtBarTime(intraday ? toLocalTime(t) : t, intraday),
-  };
-  const drawActRef = useRef<DrawingActions | null>(null);
-  drawActRef.current = {
-    add: (d) => addDrawing(chartKey, d),
-    update: (id, patch) => updateDrawing(chartKey, id, patch),
-    remove: (id) => removeDrawing(chartKey, id),
-    select: setSelectedDrawing,
-    toolDone: () => setTool(null),
-    openSettings: (id) => {
-      setSelectedDrawing(id);
-      setEditing(null);
-      setDrawingSettings(id);
-    },
-  };
+  // Drawings (Fibonacci, positions, lines) belong to the symbol, on every bar size.
+  const drawing = useDrawingLayer({
+    chartKey: `${source}:${symbol}`,
+    bars: snap?.candles ?? EMPTY_CANDLES,
+    intraday,
+    onOpenSettings: () => setEditing(null),
+  });
   // Zoom/scroll of the last chart built for a symbol+bar size, restored when the
   // chart has to be rebuilt (indicator toggled, settings changed, …).
   const viewRef = useRef<{ key: string; range: LogicalRange } | null>(null);
@@ -418,15 +391,7 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
       main = chart.addSeries(AreaSeries, { lineColor: "#ff9900", topColor: "rgba(255,153,0,0.25)", bottomColor: "rgba(255,153,0,0)" });
     }
     const markers = createSeriesMarkers(main, []);
-    const ctl = new DrawingController(chart, main, el, () => drawCtxRef.current!, {
-      add: (d) => drawActRef.current!.add(d),
-      update: (id, p) => drawActRef.current!.update(id, p),
-      remove: (id) => drawActRef.current!.remove(id),
-      select: (id) => drawActRef.current!.select(id),
-      toolDone: () => drawActRef.current!.toolDone(),
-      openSettings: (id) => drawActRef.current!.openSettings(id),
-    });
-    drawingCtl.current = ctl;
+    const detachDrawings = drawing.attach(chart, main, el);
 
     // volume histogram on its own scale at the bottom of the main pane
     // (kept hidden for sources without volume, so the sync code stays the same)
@@ -616,7 +581,7 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
     syncRef.current = () => {
       sync();
       countdown();
-      ctl.refresh();
+      drawing.refresh();
     };
     countdown();
 
@@ -659,8 +624,7 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
       if (r) viewRef.current = { key: viewKey, range: r };
       syncRef.current = null;
       clearInterval(countdownTimer);
-      ctl.destroy();
-      drawingCtl.current = null;
+      detachDrawings();
       chart.remove();
       chartRef.current = null;
     };
@@ -672,23 +636,6 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
     syncRef.current?.();
   }, [snap, shownSignals, formingTime, sigCfg]);
 
-  useEffect(() => {
-    drawingCtl.current?.refresh();
-  }, [drawings, selectedDrawing, tool, drawingsHidden, account]);
-
-  // Another symbol: nothing of the old one stays selected or half-placed.
-  useEffect(() => {
-    setTool(null);
-    setSelectedDrawing(null);
-    setDrawingSettings(null);
-  }, [chartKey]);
-  // A deleted drawing can't stay selected or open.
-  const selectedObj = drawings.find((d) => d.id === selectedDrawing) ?? null;
-  const settingsObj = drawings.find((d) => d.id === drawingSettings) ?? null;
-  useEffect(() => {
-    if (selectedDrawing && !selectedObj) setSelectedDrawing(null);
-    if (drawingSettings && !settingsObj) setDrawingSettings(null);
-  }, [selectedDrawing, selectedObj, drawingSettings, settingsObj]);
 
   // Oscillators currently on screen, and whether they all share one pane.
   const activeOsc = OSCILLATORS.filter((k) => active.has(k));
@@ -743,7 +690,7 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
                 aria-label={`${ind} settings`}
                 onMouseDown={(e) => e.stopPropagation()}
                 onClick={() => {
-                  setDrawingSettings(null);
+                  drawing.closeSettings();
                   setEditing(editing === ind ? null : ind);
                 }}
               >
@@ -768,25 +715,9 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
       </div>
       {error && <div className="p-2 down">Error: {(error as Error).message}</div>}
       <div className="flex flex-1 min-h-0">
-      <DrawingToolbar
-        chartKey={chartKey}
-        tool={tool}
-        onTool={(t) => {
-          setTool(t);
-          if (t) setSelectedDrawing(null);
-        }}
-        selected={selectedDrawing}
-        onSelect={setSelectedDrawing}
-        onSettings={() => {
-          if (!selectedDrawing) return;
-          setEditing(null);
-          setDrawingSettings(drawingSettings === selectedDrawing ? null : selectedDrawing);
-        }}
-      />
+      {drawing.toolbar}
       <div className="relative flex-1 min-h-0 min-w-0">
-        {settingsObj && (
-          <DrawingSettings chartKey={chartKey} drawing={settingsObj} onClose={() => setDrawingSettings(null)} />
-        )}
+        {drawing.settings}
         {editing === "SIGNALS" && (
           <SignalSettingsPanel widgetId={widget.id} settings={sigCfg} active={active} onClose={() => setEditing(null)} />
         )}
@@ -810,8 +741,18 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
               <span className="dim">L <span className="down">{fmt(legend.low)}</span></span>
               <span className="dim">C <span className={legend.close >= legend.open ? "up" : "down"}>{fmt(legend.close)}</span></span>
               {hasVolume && <span className="dim">Vol <span className="text-[var(--text)]">{fmtBig(legend.volume)}</span></span>}
+              {indicatorRows.length > 0 && (
+                <button
+                  type="button"
+                  onClick={toggleIndLegend}
+                  title={indLegendHidden ? "Mostrar valores de indicadores" : "Ocultar valores de indicadores"}
+                  className="pointer-events-auto dim hover:text-[var(--amber)] leading-none px-1 border border-[var(--border)] rounded"
+                >
+                  {indLegendHidden ? `▸ ${indicatorRows.length}` : "▾"}
+                </button>
+              )}
             </div>
-            {indicatorRows.length > 0 && (
+            {indicatorRows.length > 0 && !indLegendHidden && (
               <div className="flex gap-3 flex-wrap">
                 {indicatorRows.map((r) => (
                   <span key={r.label} className="dim">
@@ -879,7 +820,7 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
             </div>
           );
         })()}
-        <div ref={containerRef} className="w-full h-full" />
+        <div ref={containerRef} className="w-full h-full isolate" />
         <div
           ref={countdownRef}
           // Dark bold digits on the label colour read sharply at this size

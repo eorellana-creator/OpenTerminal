@@ -18,6 +18,7 @@ import { apiGet } from "../lib/api";
 import { connect, EXCHANGE_INFO, type AggrMarket, type FeedStatus } from "../lib/aggr/connectors";
 import { AggrEngine, type AggrBar, type AggrSnapshot, type LiqRow, type TapeRow } from "../lib/aggr/engine";
 import { AGGR_PRESETS, AGGR_TF_SEC, AGGR_TFS, REFRESH_OPTIONS, useAggr } from "../store/aggr";
+import { useDrawingLayer } from "./widgets/useDrawingLayer";
 
 const UP = "#00c853";
 const DOWN = "#ff3d3d";
@@ -186,6 +187,17 @@ export default function AggrWorkspace() {
   }, [base, tf, tfSec, enabledKey, refreshMs, fillGaps]);
 
   // ---- chart ----
+  // Drawings (Fibonacci, positions, lines) per asset, on every bar size.
+  const drawBars = useMemo(
+    () => (snap?.bars ?? []).filter((b) => b.close > 0).map((b) => ({ ...b, time: toLocalTime(b.time) })),
+    [snap]
+  );
+  const drawing = useDrawingLayer({
+    chartKey: `aggr:${base}`,
+    bars: drawBars,
+    intraday: true,
+    onOpenSettings: () => setSettingsOpen(false),
+  });
   const containerRef = useRef<HTMLDivElement>(null);
   const syncRef = useRef<((sn: AggrSnapshot) => void) | null>(null);
   const hasBars = !!snap && snap.bars.length > 0;
@@ -281,10 +293,15 @@ export default function AggrWorkspace() {
       prevLen = n;
       prevVersion = sn.version;
     };
-    syncRef.current = sync;
+    const detachDrawings = drawing.attach(chart, candles, el);
+    syncRef.current = (sn) => {
+      sync(sn);
+      drawing.refresh();
+    };
     if (snap) sync(snap);
     return () => {
       syncRef.current = null;
+      detachDrawings();
       chart.remove();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- rebuilt per asset/bar size; data goes through sync()
@@ -384,8 +401,10 @@ export default function AggrWorkspace() {
       </div>
 
       <div className="flex flex-1 min-h-0">
+        {drawing.toolbar}
         {/* chart */}
         <div className="relative flex-1 min-w-0">
+          {drawing.settings}
           {settingsOpen && (
             <div className="absolute top-2 left-2 z-30 w-[260px] bg-[rgba(10,10,10,0.97)] border border-[var(--border)] p-2 text-[11px] flex flex-col gap-1.5 shadow-lg">
               <div className="dim text-[10px] tracking-wider border-b border-[var(--border)]">CINTA DE TRADES</div>
@@ -431,7 +450,7 @@ export default function AggrWorkspace() {
               )}
             </div>
           )}
-          <div ref={containerRef} className="w-full h-full" />
+          <div ref={containerRef} className="w-full h-full isolate" />
         </div>
 
         {/* tape + liquidations */}

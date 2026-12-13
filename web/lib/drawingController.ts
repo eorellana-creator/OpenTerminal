@@ -1,9 +1,11 @@
 import type { IChartApi, ISeriesApi, SeriesType } from "lightweight-charts";
-import type { Candle } from "./api";
 import { DrawingsPrimitive, hitTest, type Coords, type Hit } from "./drawings";
 import {
   newId, type Account, type Drawing, type FibStyle, type LineStyle, type PositionStyle, type Pt, type Tool,
 } from "../store/drawings";
+
+/** A bar on the chart, as far as drawings care (time in chart time). */
+export type Bar = { time: number; open: number; high: number; low: number; close: number };
 
 /** What the controller reads from the chart widget, always the latest values. */
 export type DrawingContext = {
@@ -14,7 +16,7 @@ export type DrawingContext = {
   defaults: { fib: FibStyle; position: PositionStyle; line: LineStyle };
   account: Account;
   /** Bars on the chart, with chart (display) times. */
-  candles: Candle[];
+  candles: Bar[];
   /** Chart time → real UTC seconds, and back (intraday charts show local wall-clock time). */
   toReal: (chartTime: number) => number;
   toChart: (realTime: number) => number;
@@ -109,7 +111,7 @@ export class DrawingController {
     this.cleanup.push(() => target.removeEventListener(type, fn, capture));
   }
 
-  private step(cs: Candle[]) {
+  private step(cs: Bar[]) {
     const n = cs.length;
     return n > 1 ? cs[n - 1].time - cs[n - 2].time || 60 : 60;
   }

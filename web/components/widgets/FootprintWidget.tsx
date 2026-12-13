@@ -2,6 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useDrawingLayer } from "./useDrawingLayer";
 import {
   createChart,
   createSeriesMarkers,
@@ -54,6 +55,7 @@ const PANE_ORDER: FlowIndicator[] = ["DELTA", "DELTAPCT", "CVD", "OI", "OIDELTA"
 const ts = (t: number) => t as UTCTimestamp;
 // lightweight-charts shows timestamps as UTC: shift intraday bars to the viewer's clock.
 const toLocalTime = (t: number) => t - new Date(t * 1000).getTimezoneOffset() * 60;
+const EMPTY_BARS: { time: number; open: number; high: number; low: number; close: number }[] = [];
 const fmtVol = (n: number | undefined) =>
   n === undefined || !isFinite(n) ? "—" : Math.abs(n) >= 1000 ? fmtBig(n) : fmt(n, Math.abs(n) >= 10 ? 1 : 3);
 const fmtSigned = (n: number | undefined) => (n === undefined || !isFinite(n) ? "—" : (n > 0 ? "+" : "") + fmtVol(n));
@@ -138,6 +140,13 @@ export default function FootprintWidget({ widget }: { widget: WidgetInstance }) 
   const overlaysRef = useRef<(() => void) | null>(null);
   const syncRef = useRef<(() => void) | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  // Drawings (Fibonacci, positions, lines) per symbol, on every bar size.
+  const drawing = useDrawingLayer({
+    chartKey: `footprint:${symbol}`,
+    bars: shown ?? EMPTY_BARS,
+    intraday,
+    onOpenSettings: () => setMenuOpen(false),
+  });
   const viewRef = useRef<{ key: string; range: LogicalRange } | null>(null);
   const viewKey = viewKeyOf(symbol, market, timeframe);
   const hasData = !!shown && shown.length > 0;
@@ -366,7 +375,11 @@ export default function FootprintWidget({ widget }: { widget: WidgetInstance }) 
       pushOverlays();
     };
     sync();
-    syncRef.current = sync;
+    const detachDrawings = drawing.attach(chart, candles, el);
+    syncRef.current = () => {
+      sync();
+      drawing.refresh();
+    };
 
     const len = dataRef.current.shown?.length ?? 0;
     const fit = footprint ? Math.max(4, Math.floor(el.clientWidth / CLUSTER_SPACING)) : VISIBLE_BARS;
@@ -385,6 +398,7 @@ export default function FootprintWidget({ widget }: { widget: WidgetInstance }) 
       cancelAnimationFrame(vpFrame);
       syncRef.current = null;
       overlaysRef.current = null;
+      detachDrawings();
       chart.remove();
     };
     // Rebuild for structural changes only; data goes through sync().
@@ -460,7 +474,10 @@ export default function FootprintWidget({ widget }: { widget: WidgetInstance }) 
         <div className="p-2 down">Error: {(error as Error).message}</div>
       ) : null}
 
-      <div className="relative flex-1 min-h-0">
+      <div className="flex flex-1 min-h-0">
+      {drawing.toolbar}
+      <div className="relative flex-1 min-h-0 min-w-0">
+        {drawing.settings}
         {menuOpen && (
           <div
             className="absolute top-1 left-2 z-30 w-[350px] bg-[rgba(10,10,10,0.97)] border border-[var(--border)] p-2 text-[11px] flex flex-col gap-2 shadow-lg"
@@ -633,7 +650,7 @@ export default function FootprintWidget({ widget }: { widget: WidgetInstance }) 
           </div>
         )}
         <div className="flex w-full h-full">
-          <div ref={containerRef} className="flex-1 min-w-0 h-full" />
+          <div ref={containerRef} className="flex-1 min-w-0 h-full isolate" />
           {sidePanels > 0 && (
             <div className="flex shrink-0 border-l border-[var(--border)]" onMouseDown={(e) => e.stopPropagation()}>
               {active.has("DOM") && (
@@ -649,6 +666,7 @@ export default function FootprintWidget({ widget }: { widget: WidgetInstance }) 
             </div>
           )}
         </div>
+      </div>
       </div>
     </div>
   );
