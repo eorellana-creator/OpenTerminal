@@ -588,11 +588,15 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
     // Initial view: what this symbol+bar size was showing before a rebuild, or
     // else the most recent bars (explicit bar size) / everything (range mode).
     const VISIBLE_BARS = 150;
+    const RIGHT_GAP = 0.1;
     const len = dataRef.current.snap?.candles.length ?? 0;
     if (viewRef.current?.key === viewKey) {
       chart.timeScale().setVisibleLogicalRange(viewRef.current.range);
     } else if (timeframe && len > VISIBLE_BARS) {
-      chart.timeScale().setVisibleLogicalRange({ from: len - VISIBLE_BARS, to: len + 2 });
+      // Empty space after the last bar (~10% of the view) so the live candle isn't pressed against the price scale.
+      chart.timeScale().setVisibleLogicalRange({ from: len - VISIBLE_BARS, to: len - 1 + RIGHT_GAP * VISIBLE_BARS });
+    } else if (len > 1) {
+      chart.timeScale().setVisibleLogicalRange({ from: 0, to: len - 1 + RIGHT_GAP * len });
     } else {
       chart.timeScale().fitContent();
     }
