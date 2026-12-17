@@ -92,6 +92,14 @@ input int               InpMaxConsecLoss = 2;           // Pérdidas seguidas pa
 input bool              InpShowFiltered  = true;        // Mostrar señales descartadas
 input color             InpFilteredColor = C'90,90,90'; // Color de señales descartadas
 
+input group "Tipo B: contra tendencia, TP en la media de Bollinger"
+input bool              InpTypeB         = false;       // Tipo B activado al poner el experto (luego, botón del panel)
+input double            InpTypeBLotPct   = 50;          // Lote tipo B (% del lote del panel)
+input double            InpTypeBMinRR    = 1.0;         // R:R mínimo hasta la media (si es menor, no se opera)
+input int               InpBandWalkBars  = 3;           // No operar si cerró N velas seguidas fuera de la banda (0 = sin filtro)
+input double            InpBandExpandMax = 1.5;         // No operar si las bandas se abrieron más de x veces en 5 velas (0 = sin filtro)
+input color             InpTypeBColor    = C'255,170,0';// Color de señales tipo B
+
 //--- Fuentes que votan
 struct OtSource
   {
@@ -113,9 +121,15 @@ struct OtSignal
    int      i;
    int      side;              // 0 = buy, 1 = sell
    datetime time;
-   bool     ok;                // pasa los filtros (se opera)
+   bool     ok;                // se opera
    string   why;               // motivo del descarte
+   int      kind;              // KIND_GRAY, KIND_A (a favor) o KIND_B (contra tendencia, TP en la media)
+   double   slDist;            // distancia del SL desde el cierre de la vela de la señal
+   double   tp;                // TP: 3R (A) o la media de Bollinger (B)
+   int      result;            // en el historial: 1 llegó al TP, -1 al SL, 0 sigue abierta
   };
+
+const int KIND_GRAY = 0, KIND_A = 1, KIND_B = 2;
 
 OtSignal g_sig[];
 MqlRates g_rates[];
@@ -127,6 +141,8 @@ int      g_trend[];               // por vela: +1 alcista, -1 bajista, 0 sin dat
 CTrade   g_trade;
 long     g_magic;
 bool     g_on  = false;
+bool     g_typeB = false;
+string   g_stats = "";
 double   g_lot = 0.01;
 datetime g_lastBar = 0;        // vela abierta en la última comprobación
 datetime g_handled[2];         // última vela en la que ya se actuó, por lado
@@ -356,6 +372,35 @@ void CalcTrend()
      }
   }
 
+// Filtros propios del tipo B: rebote que compense y sin tendencia desbocada.
+string TypeBWhy(const int i, const bool buy, const double slD, const double tp)
+  {
+   const double c = g_rates[i].close;
+   if(!Valid(g_bbM[i])) return "sin media de Bollinger";
+   const double reward = buy ? tp - c : c - tp;
+   if(reward <= 0) return "ya está al otro lado de la media";
+   if(reward < slD * InpTypeBMinRR)
+      return "hasta la media hay " + DoubleToString(reward / slD, 2) + "R (mín. " + DoubleToString(InpTypeBMinRR, 1) + ")";
+   if(InpBandWalkBars > 0)
+     {
+      int run = 0;
+      for(int j = i; j >= 0 && run < InpBandWalkBars; j--)
+        {
+         if(!Valid(g_bbU[j])) break;
+         if(buy ? g_rates[j].close < g_bbL[j] : g_rates[j].close > g_bbU[j]) run++;
+         else break;
+        }
+      if(run >= InpBandWalkBars) return "paseo por la banda (" + IntegerToString(run) + " cierres fuera)";
+     }
+   if(InpBandExpandMax > 0 && i >= 5 && Valid(g_bbU[i - 5]))
+     {
+      const double wNow = g_bbU[i] - g_bbL[i];
+      const double wOld = g_bbU[i - 5] - g_bbL[i - 5];
+      if(wOld > 0 && wNow > wOld * InpBandExpandMax) return "bandas abriéndose (x" + DoubleToString(wNow / wOld, 1) + ")";
+     }
+   return "";
+  }
+
 // Aplica los filtros a cada señal, en orden, como si se hubieran operado.
 void Classify()
   {
@@ -367,15 +412,17 @@ void Classify()
      {
       for(; k < total && g_sig[k].i == i; k++)
         {
-         const bool buy = g_sig[k].side == SIDE_BUY;
-         string why = "";
+         const int  side = g_sig[k].side;
+         const bool buy  = side == SIDE_BUY;
+         const double c  = g_rates[i].close;
+         string trendWhy = "", otherWhy = "";
          if(InpTrendFilter)
            {
-            if(g_trend[i] == 0) why = "sin datos de tendencia";
-            else if(buy && g_trend[i] < 0) why = "contra tendencia (" + TfName() + " bajista)";
-            else if(!buy && g_trend[i] > 0) why = "contra tendencia (" + TfName() + " alcista)";
+            if(g_trend[i] == 0) otherWhy = "sin datos de tendencia";
+            else if(buy && g_trend[i] < 0) trendWhy = "contra tendencia (" + TfName() + " bajista)";
+            else if(!buy && g_trend[i] > 0) trendWhy = "contra tendencia (" + TfName() + " alcista)";
            }
-         if(why == "" && InpBandFilter)
+         if(otherWhy == "" && InpBandFilter)
            {
             bool touched = false;
             for(int j = i; j > i - MathMax(1, InpBandBars) && j >= 0; j--)
@@ -383,13 +430,36 @@ void Classify()
                if(!Valid(g_bbU[j])) continue;
                if(buy ? g_rates[j].low <= g_bbL[j] : g_rates[j].high >= g_bbU[j]) { touched = true; break; }
               }
-            if(!touched) why = buy ? "no tocó la banda inferior" : "no tocó la banda superior";
+            if(!touched) otherWhy = buy ? "no tocó la banda inferior" : "no tocó la banda superior";
            }
-         if(why == "" && InpRearm && !armed[g_sig[k].side])
-            why = "falta cruzar la media de Bollinger desde la última entrada";
-         g_sig[k].ok = why == "";
-         g_sig[k].why = why;
-         if(g_sig[k].ok) { armed[g_sig[k].side] = false; takenIdx[g_sig[k].side] = i; }
+         if(otherWhy == "" && InpRearm && !armed[side])
+            otherWhy = "falta cruzar la media de Bollinger desde la última entrada";
+
+         const double slD = StopDistance(i, buy, c);
+         g_sig[k].slDist = slD;
+         g_sig[k].result = 0;
+         if(otherWhy != "")
+           {
+            g_sig[k].kind = KIND_GRAY;
+            g_sig[k].why = trendWhy != "" ? trendWhy + "; " + otherWhy : otherWhy;
+            g_sig[k].tp = 0;
+           }
+         else if(trendWhy == "")
+           {
+            g_sig[k].kind = KIND_A;
+            g_sig[k].why = "";
+            g_sig[k].tp = InpRR > 0 ? (buy ? c + slD * InpRR : c - slD * InpRR) : 0;
+           }
+         else
+           {
+            const double tp = Valid(g_bbM[i]) ? g_bbM[i] : 0;
+            const string bWhy = TypeBWhy(i, buy, slD, tp);
+            g_sig[k].tp = tp;
+            if(bWhy == "") { g_sig[k].kind = KIND_B; g_sig[k].why = trendWhy; }
+            else           { g_sig[k].kind = KIND_GRAY; g_sig[k].why = trendWhy + "; tipo B: " + bWhy; }
+           }
+         g_sig[k].ok = g_sig[k].kind == KIND_A || (g_sig[k].kind == KIND_B && g_typeB);
+         if(g_sig[k].ok) { armed[side] = false; takenIdx[side] = i; }
         }
       // Tras una compra, el precio debe volver a la media (cerrar sobre ella) antes de otra compra; igual para ventas.
       if(Valid(g_bbM[i]))
@@ -398,6 +468,52 @@ void Classify()
          if(!armed[SIDE_SELL] && i > takenIdx[SIDE_SELL] && g_rates[i].close < g_bbM[i]) armed[SIDE_SELL] = true;
         }
      }
+  }
+
+// Recorre el historial tras cada señal A y B: ¿llegó antes al TP o al SL?
+// Entrada al cierre de la vela de la señal, sin breakeven ni spread. Si una vela
+// toca ambos, cuenta como SL (lo prudente).
+void ComputeStats()
+  {
+   int n[3] = {0, 0, 0}, win[3] = {0, 0, 0}, loss[3] = {0, 0, 0};
+   const int total = ArraySize(g_sig);
+   for(int k = 0; k < total; k++)
+     {
+      const int kind = g_sig[k].kind;
+      if(kind == KIND_GRAY || g_sig[k].tp <= 0) continue;
+      const int  i   = g_sig[k].i;
+      if(i >= g_n - 1) continue;                     // vela aún abierta
+      const bool buy = g_sig[k].side == SIDE_BUY;
+      const double c  = g_rates[i].close;
+      const double sl = buy ? c - g_sig[k].slDist : c + g_sig[k].slDist;
+      const double tp = g_sig[k].tp;
+      int res = 0;
+      for(int j = i + 1; j < g_n && res == 0; j++)
+        {
+         const bool hitSL = buy ? g_rates[j].low <= sl : g_rates[j].high >= sl;
+         const bool hitTP = buy ? g_rates[j].high >= tp : g_rates[j].low <= tp;
+         if(hitSL) res = -1;
+         else if(hitTP) res = 1;
+        }
+      g_sig[k].result = res;
+      n[kind]++;
+      if(res > 0) win[kind]++;
+      if(res < 0) loss[kind]++;
+     }
+   string txt = "Historial (" + IntegerToString(g_n) + " velas, sin BE)  A 1:" + DoubleToString(InpRR, 0) + ": ";
+   txt += StatText(n[KIND_A], win[KIND_A], loss[KIND_A], "TP");
+   txt += "  |  B a la media: " + StatText(n[KIND_B], win[KIND_B], loss[KIND_B], "media");
+   g_stats = txt;
+  }
+
+string StatText(const int n, const int win, const int loss, const string winName)
+  {
+   if(n == 0) return "sin señales";
+   const int closed = win + loss;
+   string t = IntegerToString(n) + " → " + IntegerToString(win) + " " + winName + ", " + IntegerToString(loss) + " SL";
+   if(n - closed > 0) t += ", " + IntegerToString(n - closed) + " abiertas";
+   if(closed > 0) t += " (" + DoubleToString(100.0 * win / closed, 0) + "%)";
+   return t;
   }
 
 string TfName()
@@ -425,6 +541,7 @@ bool Recalc()
    CalcTrend();
    ComputeSignals();
    Classify();
+   ComputeStats();
    return true;
   }
 
@@ -445,7 +562,7 @@ void DrawArrows()
    string sigKey = "";
    const int total = ArraySize(g_sig);
    for(int k = 0; k < total; k++)
-      sigKey += IntegerToString((long)g_sig[k].time) + (g_sig[k].side == SIDE_BUY ? "b" : "s") + (g_sig[k].ok ? "1" : "0");
+      sigKey += IntegerToString((long)g_sig[k].time) + (g_sig[k].side == SIDE_BUY ? "b" : "s") + IntegerToString(g_sig[k].kind) + (g_sig[k].ok ? "1" : "0");
    if(sigKey == g_drawnSig) return;
    g_drawnSig = sigKey;
 
@@ -454,18 +571,24 @@ void DrawArrows()
    for(int k = start; k < total; k++)
      {
       const OtSignal s = g_sig[k];
-      if(!s.ok && !InpShowFiltered) continue;
+      if(s.kind == KIND_GRAY && !InpShowFiltered) continue;
       const bool buy = s.side == SIDE_BUY;
       const string name = PFX + "A_" + IntegerToString((long)s.time) + (buy ? "_B" : "_S");
       const double price = buy ? g_rates[s.i].low : g_rates[s.i].high;
       if(!ObjectCreate(0, name, OBJ_ARROW, 0, s.time, price)) continue;
       ObjectSetInteger(0, name, OBJPROP_ARROWCODE, buy ? 233 : 234);
       ObjectSetInteger(0, name, OBJPROP_ANCHOR, buy ? ANCHOR_TOP : ANCHOR_BOTTOM);
-      ObjectSetInteger(0, name, OBJPROP_COLOR, !s.ok ? InpFilteredColor : buy ? InpBuyColor : InpSellColor);
-      ObjectSetInteger(0, name, OBJPROP_WIDTH, s.ok ? 2 : 1);
+      const color col = s.kind == KIND_A ? (buy ? InpBuyColor : InpSellColor) : s.kind == KIND_B ? InpTypeBColor : InpFilteredColor;
+      ObjectSetInteger(0, name, OBJPROP_COLOR, col);
+      ObjectSetInteger(0, name, OBJPROP_WIDTH, s.kind == KIND_A || s.ok ? 2 : 1);
       ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
       ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
-      ObjectSetString(0, name, OBJPROP_TOOLTIP, (buy ? "BUY " : "SELL ") + TimeToString(s.time) + (s.ok ? "" : "  —  descartada: " + s.why));
+      string tip = (buy ? "BUY " : "SELL ") + TimeToString(s.time);
+      if(s.kind == KIND_A) tip += "  —  tipo A (1:" + DoubleToString(InpRR, 0) + ")";
+      else if(s.kind == KIND_B) tip += "  —  tipo B, TP en la media" + (g_typeB ? "" : " (tipo B apagado)") + " — " + s.why;
+      else tip += "  —  descartada: " + s.why;
+      if(s.kind != KIND_GRAY) tip += s.result > 0 ? "  →  llegó al TP" : s.result < 0 ? "  →  tocó el SL" : "  →  sin resolver";
+      ObjectSetString(0, name, OBJPROP_TOOLTIP, tip);
      }
    ChartRedraw();
   }
@@ -516,9 +639,13 @@ void BuildPanel()
    ObjectSetInteger(0, PFX + "LOT", OBJPROP_COLOR, clrWhite);
    ObjectSetInteger(0, PFX + "LOT", OBJPROP_BGCOLOR, C'20,20,20');
    ObjectSetInteger(0, PFX + "LOT", OBJPROP_BORDER_COLOR, C'80,80,80');
-   MakeObj(PFX + "INFO", OBJ_LABEL, m, m + h + 6, 0, 0);
+   MakeObj(PFX + "BTNB", OBJ_BUTTON, m, m + 2 * h + 4, 160, h);
+   MakeObj(PFX + "INFO", OBJ_LABEL, m, m + 2 * h + 10, 0, 0);
    ObjectSetInteger(0, PFX + "INFO", OBJPROP_ANCHOR, ANCHOR_LEFT_LOWER);
    ObjectSetInteger(0, PFX + "INFO", OBJPROP_COLOR, clrSilver);
+   MakeObj(PFX + "STATS", OBJ_LABEL, m, m + 2 * h + 26, 0, 0);
+   ObjectSetInteger(0, PFX + "STATS", OBJPROP_ANCHOR, ANCHOR_LEFT_LOWER);
+   ObjectSetInteger(0, PFX + "STATS", OBJPROP_COLOR, C'150,150,150');
    UpdatePanel();
   }
 
@@ -545,6 +672,14 @@ void UpdatePanel()
    ObjectSetInteger(0, btn, OBJPROP_COLOR, clrWhite);
    ObjectSetInteger(0, btn, OBJPROP_STATE, false);
    ObjectSetString(0, PFX + "LOT", OBJPROP_TEXT, DoubleToString(g_lot, LotDigits()));
+   const string bb = PFX + "BTNB";
+   ObjectSetString(0, bb, OBJPROP_TEXT, g_typeB ? "TIPO B: ON" : "TIPO B: OFF");
+   ObjectSetInteger(0, bb, OBJPROP_BGCOLOR, g_typeB ? C'150,95,0' : C'50,50,50');
+   ObjectSetInteger(0, bb, OBJPROP_BORDER_COLOR, g_typeB ? InpTypeBColor : C'90,90,90');
+   ObjectSetInteger(0, bb, OBJPROP_COLOR, clrWhite);
+   ObjectSetInteger(0, bb, OBJPROP_STATE, false);
+   ObjectSetString(0, bb, OBJPROP_TOOLTIP, "Operar señales contra la tendencia de " + TfName() + " con TP en la media de Bollinger y lote al " + DoubleToString(InpTypeBLotPct, 0) + "%");
+   ObjectSetString(0, PFX + "STATS", OBJPROP_TEXT, g_stats);
 
    string info = "Última señal: " + g_lastSigText + "  |  Posiciones: " + IntegerToString(CountPositions(-1));
    if(g_on && Paused()) info += "  |  En pausa hasta mañana: " + IntegerToString(InpMaxConsecLoss) + " pérdidas seguidas";
@@ -644,9 +779,9 @@ void OnSignal(const int k)
    const int  side = g_sig[k].side;
    const int  i    = g_sig[k].i;
    const bool buy  = side == SIDE_BUY;
-   g_lastSigText = (buy ? "BUY " : "SELL ") + TimeToString(g_sig[k].time, TIME_DATE | TIME_MINUTES);
+   g_lastSigText = (buy ? "BUY " : "SELL ") + (g_sig[k].kind == KIND_B ? "(B) " : "") + TimeToString(g_sig[k].time, TIME_DATE | TIME_MINUTES);
    if(InpAlert && !MQLInfoInteger(MQL_TESTER))
-      Alert("OpenTerminal ", _Symbol, " ", EnumToString(_Period), ": señal ", buy ? "BUY" : "SELL");
+      Alert("OpenTerminal ", _Symbol, " ", EnumToString(_Period), ": señal ", buy ? "BUY" : "SELL", g_sig[k].kind == KIND_B ? " (tipo B, TP en la media)" : "");
 
    if(!g_on) { UpdatePanel(); return; }
 
@@ -661,16 +796,36 @@ void OnSignal(const int k)
       return;
      }
 
-   const double lot   = NormalizeLot(g_lot);
+   const bool   isB   = g_sig[k].kind == KIND_B;
+   const double lot   = NormalizeLot(isB ? g_lot * InpTypeBLotPct / 100.0 : g_lot);
    const double price = buy ? SymbolInfoDouble(_Symbol, SYMBOL_ASK) : SymbolInfoDouble(_Symbol, SYMBOL_BID);
    const double dir   = buy ? 1.0 : -1.0;
    const double slD   = StopDistance(i, buy, price);
-   const double tpD   = InpRR > 0 ? slD * InpRR : 0;
    const double sl    = NormalizeDouble(price - dir * slD, _Digits);
-   const double tp    = tpD > 0 ? NormalizeDouble(price + dir * tpD, _Digits) : 0;
+   double tp = 0;
+   string cmt;
+   if(isB)
+     {
+      // TP en la media de Bollinger de la vela de la señal; se comprueba otra vez con el precio real.
+      tp = NormalizeDouble(g_sig[k].tp, _Digits);
+      const double reward = buy ? tp - price : price - tp;
+      if(reward < slD * InpTypeBMinRR)
+        {
+         PrintFormat("OpenTerminal %s: tipo B ignorada, hasta la media solo hay %.2fR", _Symbol, reward / slD);
+         UpdatePanel();
+         return;
+        }
+      cmt = "OpenTerminal B " + (buy ? "BUY" : "SELL") + " media";
+     }
+   else
+     {
+      const double tpD = InpRR > 0 ? slD * InpRR : 0;
+      tp  = tpD > 0 ? NormalizeDouble(price + dir * tpD, _Digits) : 0;
+      cmt = "OpenTerminal A " + (buy ? "BUY" : "SELL") + " 1:" + DoubleToString(InpRR, 1);
+     }
 
-   const bool ok = buy ? g_trade.Buy(lot, _Symbol, 0, sl, tp, "OpenTerminal BUY 1:" + DoubleToString(InpRR, 1))
-                       : g_trade.Sell(lot, _Symbol, 0, sl, tp, "OpenTerminal SELL 1:" + DoubleToString(InpRR, 1));
+   const bool ok = buy ? g_trade.Buy(lot, _Symbol, 0, sl, tp, cmt)
+                       : g_trade.Sell(lot, _Symbol, 0, sl, tp, cmt);
    if(!ok)
       PrintFormat("OpenTerminal: orden %s %.2f falló: %d %s", buy ? "BUY" : "SELL", lot, g_trade.ResultRetcode(), g_trade.ResultRetcodeDescription());
    UpdatePanel();
@@ -696,6 +851,7 @@ void ManageBreakEven()
       const double sl   = PositionGetDouble(POSITION_SL);
       const double tp   = PositionGetDouble(POSITION_TP);
       if(sl <= 0) continue;
+      if(StringFind(PositionGetString(POSITION_COMMENT), "OpenTerminal B") == 0) continue;   // tipo B: objetivo corto, sin breakeven
       const double risk = buy ? open - sl : sl - open;
       if(risk <= 0) continue;                                  // ya está en breakeven o mejor
       const double price = buy ? bid : ask;                    // precio al que se cerraría
@@ -775,7 +931,8 @@ int OnInit()
    // Estado guardado de este gráfico (sobrevive a cambios de marco y reinicios).
    g_on  = GlobalVariableCheck(GvName("on"))  ? GlobalVariableGet(GvName("on")) > 0.5 : false;
    g_lot = GlobalVariableCheck(GvName("lot")) ? GlobalVariableGet(GvName("lot")) : InpLot;
-   if(MQLInfoInteger(MQL_TESTER)) { g_on = true; g_lot = InpLot; }
+   g_typeB = GlobalVariableCheck(GvName("typeB")) ? GlobalVariableGet(GvName("typeB")) > 0.5 : InpTypeB;
+   if(MQLInfoInteger(MQL_TESTER)) { g_on = true; g_lot = InpLot; g_typeB = InpTypeB; }
    g_lot = NormalizeLot(g_lot);
 
    // Las señales que ya existen al arrancar no se operan: solo las nuevas.
@@ -790,7 +947,8 @@ int OnInit()
       int best = -1;
       for(int k = 0; k < total; k++) if(g_sig[k].ok) best = k;
       if(best >= 0)
-         g_lastSigText = (g_sig[best].side == SIDE_BUY ? "BUY " : "SELL ") + TimeToString(g_sig[best].time, TIME_DATE | TIME_MINUTES);
+         g_lastSigText = (g_sig[best].side == SIDE_BUY ? "BUY " : "SELL ") + (g_sig[best].kind == KIND_B ? "(B) " : "")
+                       + TimeToString(g_sig[best].time, TIME_DATE | TIME_MINUTES);
      }
    if(!MQLInfoInteger(MQL_TESTER)) BuildPanel();
    EventSetTimer(1);
@@ -805,6 +963,7 @@ void OnDeinit(const int reason)
      {
       GlobalVariableDel(GvName("on"));
       GlobalVariableDel(GvName("lot"));
+      GlobalVariableDel(GvName("typeB"));
      }
    ChartRedraw();
   }
@@ -831,6 +990,15 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       g_on = !g_on;
       GlobalVariableSet(GvName("on"), g_on ? 1 : 0);
       Print("OpenTerminal ", _Symbol, " ", EnumToString(_Period), ": operación ", g_on ? "ON" : "OFF");
+      UpdatePanel();
+     }
+   else if(id == CHARTEVENT_OBJECT_CLICK && sparam == PFX + "BTNB")
+     {
+      g_typeB = !g_typeB;
+      GlobalVariableSet(GvName("typeB"), g_typeB ? 1 : 0);
+      Print("OpenTerminal ", _Symbol, " ", EnumToString(_Period), ": tipo B ", g_typeB ? "ON" : "OFF");
+      // Cambia qué señales se operan (y con ello la regla de una entrada por movimiento).
+      if(Recalc()) DrawArrows();
       UpdatePanel();
      }
    else if(id == CHARTEVENT_OBJECT_CLICK && (sparam == PFX + "LOTUP" || sparam == PFX + "LOTDN"))
