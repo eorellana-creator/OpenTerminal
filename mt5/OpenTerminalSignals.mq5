@@ -105,6 +105,7 @@ input bool              InpMedia         = false;       // Modo MEDIA activado a
 input double            InpMediaLotPct   = 100;         // Lote modo MEDIA (% del lote del panel)
 input double            InpMediaMinRR    = 0;           // R:R mínimo hasta la media (0 = cualquiera a favor)
 input int               InpMediaMaxLoss  = 0;           // Pérdidas seguidas para pausar hasta mañana (0 = sin pausa)
+input bool              InpTrailMid      = true;        // TP de MEDIA y tipo B sigue a la media (vela cerrada); si no, fijo en la de la señal
 input color             InpMediaColor    = C'0,190,255';// Color de señales modo MEDIA
 
 //--- Fuentes que votan
@@ -504,6 +505,30 @@ int Outcome(const int i, const bool buy, const double slDist, const double tp)
    return 0;
   }
 
+// Igual que Outcome, pero el objetivo es la media de la vela anterior (se mueve vela a vela).
+// Sale al tocar la media: gana si sale por encima de la entrada (compra), pierde si no.
+int OutcomeMid(const int i, const bool buy, const double slDist)
+  {
+   const double c  = g_rates[i].close;
+   const double sl = buy ? c - slDist : c + slDist;
+   for(int j = i + 1; j < g_n; j++)
+     {
+      if(buy ? g_rates[j].low <= sl : g_rates[j].high >= sl) return -1;
+      const double m = g_bbM[j - 1];
+      if(!Valid(m)) continue;
+      if(buy ? g_rates[j].high >= m : g_rates[j].low <= m)
+         return (buy ? MathMax(m, g_rates[j].open) - c : c - MathMin(m, g_rates[j].open)) > 0 ? 1 : -1;
+     }
+   return 0;
+  }
+
+int OutcomeTarget(const int k, const bool mid)
+  {
+   const bool buy = g_sig[k].side == SIDE_BUY;
+   if(mid && InpTrailMid) return OutcomeMid(g_sig[k].i, buy, g_sig[k].slDist);
+   return Outcome(g_sig[k].i, buy, g_sig[k].slDist, mid ? g_sig[k].tpMid : g_sig[k].tp);
+  }
+
 void ComputeStats()
   {
    int n[3] = {0, 0, 0}, win[3] = {0, 0, 0}, loss[3] = {0, 0, 0};
@@ -512,7 +537,7 @@ void ComputeStats()
    for(int k = 0; k < total; k++)
      {
       if(!g_sig[k].medOk || g_sig[k].i >= g_n - 1) continue;
-      const int res = Outcome(g_sig[k].i, g_sig[k].side == SIDE_BUY, g_sig[k].slDist, g_sig[k].tpMid);
+      const int res = OutcomeTarget(k, true);
       g_sig[k].resultMid = res;
       mn++;
       if(res > 0) mwin++;
@@ -524,7 +549,7 @@ void ComputeStats()
       if(kind == KIND_GRAY || g_sig[k].tp <= 0) continue;
       const int  i   = g_sig[k].i;
       if(i >= g_n - 1) continue;                     // vela aún abierta
-      const int res = Outcome(i, g_sig[k].side == SIDE_BUY, g_sig[k].slDist, g_sig[k].tp);
+      const int res = OutcomeTarget(k, kind == KIND_B);
       g_sig[k].result = res;
       n[kind]++;
       if(res > 0) win[kind]++;
@@ -914,7 +939,7 @@ void ManageBreakEven()
       const double tp   = PositionGetDouble(POSITION_TP);
       if(sl <= 0) continue;
       const string pc = PositionGetString(POSITION_COMMENT);
-      if(StringFind(pc, "OpenTerminal B") == 0 || StringFind(pc, "OpenTerminal M") == 0) continue;   // objetivo corto: sin breakeven   // tipo B: objetivo corto, sin breakeven
+      if(StringFind(pc, "OpenTerminal B") == 0 || StringFind(pc, "OpenTerminal M") == 0) continue;   // objetivo corto: sin breakeven
       const double risk = buy ? open - sl : sl - open;
       if(risk <= 0) continue;                                  // ya está en breakeven o mejor
       const double price = buy ? bid : ask;                    // precio al que se cerraría
@@ -927,6 +952,42 @@ void ManageBreakEven()
          PrintFormat("OpenTerminal: #%I64u a breakeven (SL %s)", t, DoubleToString(newSL, _Digits));
       else
          PrintFormat("OpenTerminal: no se pudo mover #%I64u a breakeven: %d %s", t, g_trade.ResultRetcode(), g_trade.ResultRetcodeDescription());
+     }
+  }
+
+// MEDIA y tipo B: el TP sigue a la media de Bollinger de la última vela cerrada.
+// Si el precio ya está más allá de esa media, se cierra la posición.
+void ManageMidTP()
+  {
+   if(!InpTrailMid || g_n < 2 || !Valid(g_bbM[g_n - 2])) return;
+   const double mid = NormalizeDouble(g_bbM[g_n - 2], _Digits);
+   const double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   const double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   const double minDist = (MathMax(SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL),
+                                   SymbolInfoInteger(_Symbol, SYMBOL_TRADE_FREEZE_LEVEL)) + 1) * _Point;
+   for(int k = PositionsTotal() - 1; k >= 0; k--)
+     {
+      const ulong t = PositionGetTicket(k);
+      if(t == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol || PositionGetInteger(POSITION_MAGIC) != g_magic) continue;
+      const string pc = PositionGetString(POSITION_COMMENT);
+      if(StringFind(pc, "OpenTerminal B") != 0 && StringFind(pc, "OpenTerminal M") != 0) continue;
+      const bool   buy   = PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY;
+      const double tp    = PositionGetDouble(POSITION_TP);
+      const double sl    = PositionGetDouble(POSITION_SL);
+      const double price = buy ? bid : ask;                    // precio al que se cerraría
+      if(buy ? price >= mid : price <= mid)
+        {
+         if(g_trade.PositionClose(t))
+            PrintFormat("OpenTerminal: #%I64u cerrada en la media (%s)", t, DoubleToString(mid, _Digits));
+         else
+            PrintFormat("OpenTerminal: no se pudo cerrar #%I64u en la media: %d %s", t, g_trade.ResultRetcode(), g_trade.ResultRetcodeDescription());
+         continue;
+        }
+      if(MathAbs(tp - mid) < _Point / 2) continue;
+      if(buy ? mid - price < minDist : price - mid < minDist) continue;
+      if(g_trade.PositionModify(t, sl, mid))
+         PrintFormat("OpenTerminal: #%I64u TP a la media %s", t, DoubleToString(mid, _Digits));
      }
   }
 
@@ -1037,6 +1098,7 @@ void Evaluate()
   {
    if(!Recalc() || g_n < 2) return;
    DrawArrows();
+   ManageMidTP();
    const datetime cur = g_rates[g_n - 1].time;
    if(InpTradeOpenBar)
       CheckBar(g_n - 1);                // la señal puede aparecer y desaparecer dentro de la vela
