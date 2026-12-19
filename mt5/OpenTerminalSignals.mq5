@@ -111,6 +111,15 @@ input double            InpMidBackupAtr  = 0.25;        // MEDIA/B: TP de respal
 input bool              InpTrailMid      = true;        // MEDIA y tipo B: cerrar al tocar la media en vivo; si no, TP fijo en la de la señal
 input color             InpMediaColor    = C'0,190,255';// Color de señales modo MEDIA
 
+input group "Modo MEDIA: filtros contra entradas repetidas en tendencia"
+input bool              InpMediaRearm    = true;        // Repetir lado solo tras cerrar al otro lado de la media
+input int               InpMediaSideLoss = 2;           // Pérdidas seguidas en un lado para pausarlo hasta cruzar la media (0 = sin pausa)
+input bool              InpMediaBandFilt = true;        // Aplicar los filtros de paseo por la banda y bandas abriéndose (los del tipo B)
+input bool              InpSlopeFilter   = true;        // No operar contra la pendiente de la media de Bollinger
+input int               InpSlopeBars     = 10;          // Pendiente: velas atrás
+input double            InpSlopeMaxAtr   = 1.0;         // Pendiente: lo máximo que puede moverse la media en contra (x ATR)
+input bool              InpSlopeAB       = false;       // Aplicar también el filtro de pendiente a las señales A y B
+
 //--- Fuentes que votan
 struct OtSource
   {
@@ -142,6 +151,9 @@ struct OtSignal
    bool     medOk;             // válida en modo MEDIA (la media queda a favor)
    double   tpMid;             // media de Bollinger en la vela de la señal
    int      resultMid;         // en el historial, yendo a la media
+   double   rMid;              // en el historial, resultado en R yendo a la media
+   bool     medRaw;            // la media queda a favor (MEDIA sin filtros)
+   string   medWhy;            // por qué MEDIA la descarta
   };
 
 const int KIND_GRAY = 0, KIND_A = 1, KIND_B = 2;
@@ -157,6 +169,7 @@ CTrade   g_trade;
 long     g_magic;
 bool     g_on  = false;
 bool     g_typeB = false;
+bool     g_medBlocked[2] = { false, false };  // MEDIA: lado en pausa por pérdidas seguidas (estado en la última vela)
 bool     g_media = false;      // modo MEDIA: ignora las reglas A/B y opera todas las señales a la media
 string   g_stats = "";
 double   g_lot = 0.01;
@@ -397,6 +410,12 @@ string TypeBWhy(const int i, const bool buy, const double slD, const double tp)
    if(reward <= 0) return "ya está al otro lado de la media";
    if(reward < slD * InpTypeBMinRR)
       return "hasta la media hay " + DoubleToString(reward / slD, 2) + "R (mín. " + DoubleToString(InpTypeBMinRR, 1) + ")";
+   return BandWhy(i, buy);
+  }
+
+// Tendencia desbocada: N cierres seguidos fuera de la banda, o bandas abriéndose de golpe.
+string BandWhy(const int i, const bool buy)
+  {
    if(InpBandWalkBars > 0)
      {
       int run = 0;
@@ -417,15 +436,45 @@ string TypeBWhy(const int i, const bool buy, const double slD, const double tp)
    return "";
   }
 
+// Pendiente de la media: una compra no se toma si la media cayó más de InpSlopeMaxAtr x ATR
+// en las últimas InpSlopeBars velas (al revés para las ventas). Ve la tendencia local
+// mucho antes que la EMA del marco mayor.
+string SlopeWhy(const int i, const bool buy)
+  {
+   const int b = i - MathMax(1, InpSlopeBars);
+   if(b < 0 || !Valid(g_bbM[i]) || !Valid(g_bbM[b]) || !Valid(g_atr[i]) || g_atr[i] <= 0) return "";
+   const double s = (g_bbM[i] - g_bbM[b]) / g_atr[i];
+   if(buy ? s < -InpSlopeMaxAtr : s > InpSlopeMaxAtr)
+      return "media " + (buy ? "bajando " : "subiendo ") + DoubleToString(MathAbs(s), 1) + " ATR en "
+             + IntegerToString(MathMax(1, InpSlopeBars)) + " velas (máx. " + DoubleToString(InpSlopeMaxAtr, 1) + ")";
+   return "";
+  }
+
+struct OtPend { int side; int exitIdx; int res; };
+
 // Aplica los filtros a cada señal, en orden, como si se hubieran operado.
 void Classify()
   {
    bool armed[2] = { true, true };
    int  takenIdx[2] = { -1, -1 };
+   // Modo MEDIA, simulado en orden: rearme, pérdidas seguidas por lado y pausa del lado.
+   bool   mArmed[2]   = { true, true };
+   int    mTaken[2]   = { -1, -1 };
+   int    mStreak[2]  = { 0, 0 };
+   bool   mBlocked[2] = { false, false };
+   OtPend pend[];
    int  k = 0;
    const int total = ArraySize(g_sig);
    for(int i = 0; i < g_n; i++)
      {
+      // Operaciones MEDIA que se cerraron en la vela anterior: actualizan la racha de su lado.
+      for(int p = ArraySize(pend) - 1; p >= 0; p--)
+        {
+         if(pend[p].exitIdx != i - 1) continue;
+         const int ps = pend[p].side;
+         mStreak[ps] = pend[p].res < 0 ? mStreak[ps] + 1 : 0;
+         if(InpMediaSideLoss > 0 && mStreak[ps] >= InpMediaSideLoss) mBlocked[ps] = true;
+        }
       for(; k < total && g_sig[k].i == i; k++)
         {
          const int  side = g_sig[k].side;
@@ -448,6 +497,7 @@ void Classify()
               }
             if(!touched) otherWhy = buy ? "no tocó la banda inferior" : "no tocó la banda superior";
            }
+         if(otherWhy == "" && InpSlopeAB) otherWhy = SlopeWhy(i, buy);
          if(otherWhy == "" && InpRearm && !armed[side])
             otherWhy = "falta cruzar la media de Bollinger desde la última entrada";
 
@@ -479,8 +529,37 @@ void Classify()
          // Modo MEDIA: basta con que la media quede a favor (y el R:R mínimo, si se pide).
          g_sig[k].tpMid = Valid(g_bbM[i]) ? g_bbM[i] : 0;
          g_sig[k].resultMid = 0;
+         g_sig[k].rMid = 0;
          const double rewMid = g_sig[k].tpMid > 0 ? (buy ? g_sig[k].tpMid - c : c - g_sig[k].tpMid) : 0;
-         g_sig[k].medOk = rewMid > 0 && rewMid >= slD * InpMediaMinRR;
+         g_sig[k].medRaw = rewMid > 0 && rewMid >= slD * InpMediaMinRR;
+         string mw = "";
+         if(!g_sig[k].medRaw)
+            mw = "el precio ya estaba al otro lado de la media" + (InpMediaMinRR > 0 ? " o con menos de " + DoubleToString(InpMediaMinRR, 1) + "R" : "");
+         else if(InpMediaRearm && !mArmed[side])
+            mw = "falta cerrar " + (buy ? "sobre" : "bajo") + " la media desde la última entrada";
+         else if(mBlocked[side])
+            mw = IntegerToString(mStreak[side]) + " pérdidas seguidas en " + (buy ? "compras" : "ventas") + ": en pausa hasta cerrar " + (buy ? "sobre" : "bajo") + " la media";
+         else
+           {
+            if(InpSlopeFilter) mw = SlopeWhy(i, buy);
+            if(mw == "" && InpMediaBandFilt) mw = BandWhy(i, buy);
+           }
+         g_sig[k].medWhy = mw;
+         g_sig[k].medOk = mw == "";
+         if(g_sig[k].medOk)
+           {
+            mArmed[side] = false;
+            mTaken[side] = i;
+            int ex; double r;
+            g_sig[k].resultMid = MidTrade(i, buy, slD, g_sig[k].tpMid, ex, r);
+            g_sig[k].rMid = r;
+            if(ex >= 0)
+              {
+               const int m = ArraySize(pend);
+               ArrayResize(pend, m + 1);
+               pend[m].side = side; pend[m].exitIdx = ex; pend[m].res = g_sig[k].resultMid;
+              }
+           }
          g_sig[k].ok = g_media ? g_sig[k].medOk : g_sig[k].okAB;
         }
       // Tras una compra, el precio debe volver a la media (cerrar sobre ella) antes de otra compra; igual para ventas.
@@ -488,8 +567,17 @@ void Classify()
         {
          if(!armed[SIDE_BUY]  && i > takenIdx[SIDE_BUY]  && g_rates[i].close > g_bbM[i]) armed[SIDE_BUY]  = true;
          if(!armed[SIDE_SELL] && i > takenIdx[SIDE_SELL] && g_rates[i].close < g_bbM[i]) armed[SIDE_SELL] = true;
+         for(int s2 = 0; s2 < 2; s2++)
+           {
+            const bool crossed = s2 == SIDE_BUY ? g_rates[i].close > g_bbM[i] : g_rates[i].close < g_bbM[i];
+            if(!crossed) continue;
+            if(!mArmed[s2] && i > mTaken[s2]) mArmed[s2] = true;
+            if(mBlocked[s2]) { mBlocked[s2] = false; mStreak[s2] = 0; }
+           }
         }
      }
+   g_medBlocked[0] = mBlocked[0];
+   g_medBlocked[1] = mBlocked[1];
   }
 
 // Recorre el historial tras cada señal A y B: ¿llegó antes al TP o al SL?
@@ -508,19 +596,36 @@ int Outcome(const int i, const bool buy, const double slDist, const double tp)
    return 0;
   }
 
-// Igual que Outcome, pero el objetivo es la media de cada vela (se mueve con el precio).
-// Sale al tocar la media: gana si sale por encima de la entrada (compra), pierde si no.
-int OutcomeMid(const int i, const bool buy, const double slDist)
+// Operación a la media desde el cierre de la vela i: 1 gana, -1 pierde, 0 sigue abierta.
+// Con InpTrailMid el objetivo es la media de cada vela (se mueve con el precio) y gana
+// solo si sale a favor de la entrada; si no, el TP fijo es la media de la vela de la señal.
+// Si una vela toca SL y objetivo, cuenta como SL. exitIdx: vela de salida; r: resultado en R.
+int MidTrade(const int i, const bool buy, const double slDist, const double tpMid, int &exitIdx, double &r)
   {
-   const double c  = g_rates[i].close;
-   const double sl = buy ? c - slDist : c + slDist;
+   exitIdx = -1;
+   r = 0;
+   if(slDist <= 0) return 0;
+   const double c   = g_rates[i].close;
+   const double dir = buy ? 1.0 : -1.0;
+   const double sl  = c - dir * slDist;
    for(int j = i + 1; j < g_n; j++)
      {
-      if(buy ? g_rates[j].low <= sl : g_rates[j].high >= sl) return -1;
-      const double m = g_bbM[j];   // media de esa vela (la que se toca en vivo)
-      if(!Valid(m)) continue;
-      if(buy ? g_rates[j].high >= m : g_rates[j].low <= m)
-         return (buy ? MathMax(m, g_rates[j].open) - c : c - MathMin(m, g_rates[j].open)) > 0 ? 1 : -1;
+      if(buy ? g_rates[j].low <= sl : g_rates[j].high >= sl) { exitIdx = j; r = -1; return -1; }
+      double px;
+      if(InpTrailMid)
+        {
+         const double m = g_bbM[j];   // media de esa vela (la que se toca en vivo)
+         if(!Valid(m) || !(buy ? g_rates[j].high >= m : g_rates[j].low <= m)) continue;
+         px = buy ? MathMax(m, g_rates[j].open) : MathMin(m, g_rates[j].open);
+        }
+      else
+        {
+         if(tpMid <= 0 || !(buy ? g_rates[j].high >= tpMid : g_rates[j].low <= tpMid)) continue;
+         px = tpMid;
+        }
+      exitIdx = j;
+      r = dir * (px - c) / slDist;
+      return r > 0 ? 1 : -1;
      }
    return 0;
   }
@@ -528,23 +633,29 @@ int OutcomeMid(const int i, const bool buy, const double slDist)
 int OutcomeTarget(const int k, const bool mid)
   {
    const bool buy = g_sig[k].side == SIDE_BUY;
-   if(mid && InpTrailMid) return OutcomeMid(g_sig[k].i, buy, g_sig[k].slDist);
-   return Outcome(g_sig[k].i, buy, g_sig[k].slDist, mid ? g_sig[k].tpMid : g_sig[k].tp);
+   if(mid) { int ex; double r; return MidTrade(g_sig[k].i, buy, g_sig[k].slDist, g_sig[k].tpMid, ex, r); }
+   return Outcome(g_sig[k].i, buy, g_sig[k].slDist, g_sig[k].tp);
   }
 
 void ComputeStats()
   {
    int n[3] = {0, 0, 0}, win[3] = {0, 0, 0}, loss[3] = {0, 0, 0};
-   int mn = 0, mwin = 0, mloss = 0;
+   // MEDIA filtrada (resultado ya simulado en Classify) frente a MEDIA sin filtros.
+   int mn = 0, mwin = 0, mloss = 0, rn = 0, rwin = 0, rloss = 0;
+   double mR = 0, rR = 0;
    const int total = ArraySize(g_sig);
    for(int k = 0; k < total; k++)
      {
-      if(!g_sig[k].medOk || g_sig[k].i >= g_n - 1) continue;
-      const int res = OutcomeTarget(k, true);
-      g_sig[k].resultMid = res;
-      mn++;
-      if(res > 0) mwin++;
-      if(res < 0) mloss++;
+      if(!g_sig[k].medRaw || g_sig[k].i >= g_n - 1) continue;
+      int ex; double r;
+      const int res = MidTrade(g_sig[k].i, g_sig[k].side == SIDE_BUY, g_sig[k].slDist, g_sig[k].tpMid, ex, r);
+      rn++; rR += r;
+      if(res > 0) rwin++;
+      if(res < 0) rloss++;
+      if(!g_sig[k].medOk) continue;
+      mn++; mR += g_sig[k].rMid;
+      if(g_sig[k].resultMid > 0) mwin++;
+      if(g_sig[k].resultMid < 0) mloss++;
      }
    for(int k = 0; k < total; k++)
      {
@@ -558,11 +669,26 @@ void ComputeStats()
       if(res > 0) win[kind]++;
       if(res < 0) loss[kind]++;
      }
-   string txt = "Historial (" + IntegerToString(g_n) + " velas, sin BE)  A 1:" + DoubleToString(InpRR, 0) + ": ";
-   txt += StatText(n[KIND_A], win[KIND_A], loss[KIND_A], "TP");
-   txt += "  |  B a la media: " + StatText(n[KIND_B], win[KIND_B], loss[KIND_B], "media");
-   txt += "  |  MEDIA (todas): " + StatText(mn, mwin, mloss, "media");
+   string txt = "Historial (" + IntegerToString(g_n) + " velas, sin BE)  ";
+   if(g_media)
+     {
+      // Con MEDIA activo se compara con y sin filtros (lo de A/B no aplica).
+      txt += "MEDIA filtrada: " + StatText(mn, mwin, mloss, "media") + NetR(mn, mR);
+      txt += "  |  sin filtros: " + StatText(rn, rwin, rloss, "media") + NetR(rn, rR);
+     }
+   else
+     {
+      txt += "A 1:" + DoubleToString(InpRR, 0) + ": " + StatText(n[KIND_A], win[KIND_A], loss[KIND_A], "TP");
+      txt += "  |  B a la media: " + StatText(n[KIND_B], win[KIND_B], loss[KIND_B], "media");
+      txt += "  |  MEDIA: " + StatText(mn, mwin, mloss, "media") + NetR(mn, mR);
+     }
    g_stats = txt;
+  }
+
+string NetR(const int n, const double r)
+  {
+   if(n == 0) return "";
+   return ", neto " + (r >= 0 ? "+" : "") + DoubleToString(r, 1) + "R";
   }
 
 string StatText(const int n, const int win, const int loss, const string winName)
@@ -630,7 +756,7 @@ void DrawArrows()
    for(int k = start; k < total; k++)
      {
       const OtSignal s = g_sig[k];
-      if(!s.ok && s.kind == KIND_GRAY && !InpShowFiltered) continue;
+      if(!InpShowFiltered && (g_media ? !s.medOk : s.kind == KIND_GRAY)) continue;
       const bool buy = s.side == SIDE_BUY;
       const string name = PFX + "A_" + IntegerToString((long)s.time) + (buy ? "_B" : "_S");
       const double price = buy ? g_rates[s.i].low : g_rates[s.i].high;
@@ -647,8 +773,9 @@ void DrawArrows()
       string tip = (buy ? "BUY " : "SELL ") + TimeToString(s.time);
       if(g_media)
         {
-         if(s.medOk) tip += "  —  modo MEDIA, TP en la media" + (s.resultMid > 0 ? "  →  llegó a la media" : s.resultMid < 0 ? "  →  tocó el SL" : "  →  sin resolver");
-         else tip += "  —  modo MEDIA: el precio ya estaba al otro lado de la media" + (InpMediaMinRR > 0 ? " o con menos de " + DoubleToString(InpMediaMinRR, 1) + "R" : "");
+         if(s.medOk) tip += "  —  modo MEDIA, TP en la media" + (s.resultMid > 0 ? "  →  ganó " : s.resultMid < 0 ? "  →  perdió " : "  →  sin resolver")
+                         + (s.resultMid != 0 ? DoubleToString(s.rMid, 2) + "R" : "");
+         else tip += "  —  modo MEDIA, descartada: " + s.medWhy;
          ObjectSetString(0, name, OBJPROP_TOOLTIP, tip);
          continue;
         }
@@ -760,13 +887,15 @@ void UpdatePanel()
    ObjectSetInteger(0, bm, OBJPROP_BORDER_COLOR, g_media ? InpMediaColor : C'90,90,90');
    ObjectSetInteger(0, bm, OBJPROP_COLOR, clrWhite);
    ObjectSetInteger(0, bm, OBJPROP_STATE, false);
-   ObjectSetString(0, bm, OBJPROP_TOOLTIP, "Opera todas las señales con TP en la media de Bollinger, sin filtros de tendencia, banda ni tipo A/B");
+   ObjectSetString(0, bm, OBJPROP_TOOLTIP, "Opera las señales con TP en la media de Bollinger, sin reglas A/B; filtros propios: rearme, pausa por lado, pendiente y bandas");
    ObjectSetInteger(0, bb, OBJPROP_STATE, false);
    ObjectSetString(0, bb, OBJPROP_TOOLTIP, "Operar señales contra la tendencia de " + TfName() + " con TP en la media de Bollinger y lote al " + DoubleToString(InpTypeBLotPct, 0) + "%");
    ObjectSetString(0, PFX + "STATS", OBJPROP_TEXT, g_stats);
 
    string info = "Última señal: " + g_lastSigText + "  |  Posiciones: " + IntegerToString(CountPositions(-1));
    if(g_on && Paused()) info += "  |  En pausa hasta mañana: " + IntegerToString(PauseLimit()) + " pérdidas seguidas";
+   if(g_media && g_medBlocked[SIDE_BUY])  info += "  |  Compras en pausa hasta cerrar sobre la media";
+   if(g_media && g_medBlocked[SIDE_SELL]) info += "  |  Ventas en pausa hasta cerrar bajo la media";
    if(g_on && (!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) || !MQLInfoInteger(MQL_TRADE_ALLOWED)))
       info += "  |  ¡Trading algorítmico desactivado!";
    ObjectSetString(0, PFX + "INFO", OBJPROP_TEXT, info);
