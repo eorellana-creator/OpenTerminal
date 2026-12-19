@@ -31,6 +31,7 @@ import type { Signal } from "../../lib/signals";
 import { playSignalSound } from "../../lib/signalSound";
 import IndicatorSettings, { BollSettingsPanel, SignalSettingsPanel } from "./IndicatorSettings";
 import { useDrawingLayer } from "./useDrawingLayer";
+import { ChartTemplatesButton } from "./ChartTemplates";
 
 const RANGES = ["1D", "5D", "1M", "2M", "6M", "YTD", "1Y", "5Y", "MAX"] as const;
 // Explicit bar sizes; picking one overrides the range's automatic bar size.
@@ -134,6 +135,7 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
   const osc = useOscSettings(widget.id);
   const boll = useBollSettings(widget.id);
   const updateOsc = useChartIndicators((s) => s.update);
+  const applyAll = useChartIndicators((s) => s.applyAll);
   const containerRef = useRef<HTMLDivElement>(null);
   const countdownRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -349,6 +351,23 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
     bars: snap?.candles ?? EMPTY_CANDLES,
     intraday,
     onOpenSettings: () => setEditing(null),
+    extraTools: (
+      <ChartTemplatesButton
+        current={() => ({
+          active: [...active], osc, boll, signals: sigCfg,
+          range, timeframe, chartType, legendHidden: indLegendHidden,
+        })}
+        onApply={(t) => {
+          applyAll(widget.id, t);
+          if ((RANGES as readonly string[]).includes(t.range)) setRange(t.range as Range);
+          setTimeframe(t.timeframe && (TIMEFRAMES as readonly string[]).includes(t.timeframe) ? (t.timeframe as Timeframe) : null);
+          if ((CHART_TYPES as readonly string[]).includes(t.chartType)) setChartType(t.chartType as ChartType);
+          localStorage.setItem(legendKey, t.legendHidden ? "1" : "0");
+          setIndLegendHidden(t.legendHidden);
+          setEditing(null);
+        }}
+      />
+    ),
   });
   // Zoom/scroll of the last chart built for a symbol+bar size, restored when the
   // chart has to be rebuilt (indicator toggled, settings changed, …).

@@ -162,13 +162,15 @@ function ToolGroup({ tools, tool, onTool }: { tools: Tool[]; tool: Tool | null; 
 }
 
 /** Drawing tools down the left edge of a chart. Always visible. */
-export function DrawingToolbar({ chartKey, tool, onTool, selected, onSelect, onSettings }: {
+export function DrawingToolbar({ chartKey, tool, onTool, selected, onSelect, onSettings, extra }: {
   chartKey: string;
   tool: Tool | null;
   onTool: (t: Tool | null) => void;
   selected: string | null;
   onSelect: (id: string | null) => void;
   onSettings: () => void;
+  /** More buttons below the drawing ones (e.g. chart templates). */
+  extra?: React.ReactNode;
 }) {
   const hidden = useDrawings((s) => !!s.hidden[chartKey]);
   const count = useDrawings((s) => s.byKey[chartKey]?.length ?? 0);
@@ -233,6 +235,12 @@ export function DrawingToolbar({ chartKey, tool, onTool, selected, onSelect, onS
           <path d="M7 8l4 5M11 8l-4 5" />
         </Svg>
       </button>
+      {extra && (
+        <>
+          <div className="w-5 border-t border-[var(--border)] my-1" />
+          {extra}
+        </>
+      )}
     </div>
   );
 }

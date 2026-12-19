@@ -110,6 +110,8 @@ type State = {
   update: <K extends OscKey>(widgetId: string, key: K, patch: Partial<OscSettings[K]>) => void;
   reset: (widgetId: string, key: OscKey) => void;
   toggleActive: (widgetId: string, indicator: string) => void;
+  /** Replaces all of a chart's indicator state at once (loading a template). */
+  applyAll: (widgetId: string, v: { active: string[]; osc: OscSettings; boll: BollSettings; signals: SignalSettings }) => void;
 };
 
 export const useChartIndicators = create<State>()(
@@ -152,6 +154,13 @@ export const useChartIndicators = create<State>()(
           const next = cur.includes(indicator) ? cur.filter((x) => x !== indicator) : [...cur, indicator];
           return { active: { ...st.active, [widgetId]: next } };
         }),
+      applyAll: (widgetId, v) =>
+        set((st) => ({
+          active: { ...st.active, [widgetId]: [...v.active] },
+          byWidget: { ...st.byWidget, [widgetId]: structuredClone(v.osc) },
+          boll: { ...st.boll, [widgetId]: { ...v.boll } },
+          signals: { ...st.signals, [widgetId]: { ...v.signals, exclude: [...v.signals.exclude] } },
+        })),
     }),
     {
       name: "openterminal-chart-indicators",

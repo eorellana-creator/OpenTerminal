@@ -33,12 +33,14 @@ const fmtChartTime = (chartTime: number, intraday: boolean) => {
  * Call `attach` in the effect that builds the chart (it returns the cleanup),
  * and put `toolbar` left of the chart and `settings` inside its box.
  */
-export function useDrawingLayer({ chartKey, bars, intraday, onOpenSettings }: {
+export function useDrawingLayer({ chartKey, bars, intraday, onOpenSettings, extraTools }: {
   chartKey: string;
   bars: Bar[];
   intraday: boolean;
   /** Called when a drawing's settings open (e.g. to close other panels). */
   onOpenSettings?: () => void;
+  /** More toolbar buttons under the drawing ones. */
+  extraTools?: React.ReactNode;
 }) {
   const [tool, setTool] = useState<Tool | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
@@ -125,6 +127,7 @@ export function useDrawingLayer({ chartKey, bars, intraday, onOpenSettings }: {
       }}
       selected={selected}
       onSelect={setSelected}
+      extra={extraTools}
       onSettings={() => {
         if (!selected) return;
         if (settingsId !== selected) openSettingsRef.current?.();
