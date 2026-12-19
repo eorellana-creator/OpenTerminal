@@ -105,7 +105,10 @@ input bool              InpMedia         = false;       // Modo MEDIA activado a
 input double            InpMediaLotPct   = 100;         // Lote modo MEDIA (% del lote del panel)
 input double            InpMediaMinRR    = 0;           // R:R mínimo hasta la media (0 = cualquiera a favor)
 input int               InpMediaMaxLoss  = 0;           // Pérdidas seguidas para pausar hasta mañana (0 = sin pausa)
-input bool              InpTrailMid      = true;        // TP de MEDIA y tipo B sigue a la media (vela cerrada); si no, fijo en la de la señal
+input bool              InpMediaBE       = true;        // MEDIA: mover el SL a la entrada al llegar a 1R (como las A)
+input bool              InpMediaOpenBar  = true;        // MEDIA: entrar en la vela abierta, apenas aparece la señal
+input double            InpMidBackupAtr  = 0.25;        // MEDIA/B: TP de respaldo del bróker, más allá de la media (x ATR)
+input bool              InpTrailMid      = true;        // MEDIA y tipo B: cerrar al tocar la media en vivo; si no, TP fijo en la de la señal
 input color             InpMediaColor    = C'0,190,255';// Color de señales modo MEDIA
 
 //--- Fuentes que votan
@@ -505,7 +508,7 @@ int Outcome(const int i, const bool buy, const double slDist, const double tp)
    return 0;
   }
 
-// Igual que Outcome, pero el objetivo es la media de la vela anterior (se mueve vela a vela).
+// Igual que Outcome, pero el objetivo es la media de cada vela (se mueve con el precio).
 // Sale al tocar la media: gana si sale por encima de la entrada (compra), pierde si no.
 int OutcomeMid(const int i, const bool buy, const double slDist)
   {
@@ -514,7 +517,7 @@ int OutcomeMid(const int i, const bool buy, const double slDist)
    for(int j = i + 1; j < g_n; j++)
      {
       if(buy ? g_rates[j].low <= sl : g_rates[j].high >= sl) return -1;
-      const double m = g_bbM[j - 1];
+      const double m = g_bbM[j];   // media de esa vela (la que se toca en vivo)
       if(!Valid(m)) continue;
       if(buy ? g_rates[j].high >= m : g_rates[j].low <= m)
          return (buy ? MathMax(m, g_rates[j].open) - c : c - MathMin(m, g_rates[j].open)) > 0 ? 1 : -1;
@@ -678,40 +681,48 @@ void MakeObj(const string name, const ENUM_OBJECT type, const int x, const int y
 
 void BuildPanel()
   {
+   // Una sola línea abajo a la izquierda: OPERACIÓN, TIPO B, MODO MEDIA y lote.
    // En las esquinas inferiores el punto de anclaje de botones y casillas es
    // su esquina superior izquierda, así que la distancia Y incluye la altura.
-   const int m = 8, h = 24;
-   MakeObj(PFX + "BTN", OBJ_BUTTON, m, m + h, 160, h);
-   MakeObj(PFX + "LOTLBL", OBJ_LABEL, m + 168, m + h - 5, 0, 0);
-   ObjectSetString(0, PFX + "LOTLBL", OBJPROP_TEXT, "Lote");
-   ObjectSetInteger(0, PFX + "LOTLBL", OBJPROP_COLOR, clrSilver);
-   ObjectSetInteger(0, PFX + "LOTLBL", OBJPROP_ANCHOR, ANCHOR_LEFT_LOWER);
-   MakeObj(PFX + "LOTDN", OBJ_BUTTON, m + 202, m + h, 24, h);
-   MakeObj(PFX + "LOT", OBJ_EDIT, m + 228, m + h, 62, h);
-   MakeObj(PFX + "LOTUP", OBJ_BUTTON, m + 292, m + h, 24, h);
+   const int m = 6, h = 18, y = m + h;
+   int x = m;
+   MakeObj(PFX + "BTN",   OBJ_BUTTON, x, y, 74, h);  x += 74 + 3;
+   MakeObj(PFX + "BTNB",  OBJ_BUTTON, x, y, 70, h);  x += 70 + 3;
+   MakeObj(PFX + "BTNM",  OBJ_BUTTON, x, y, 70, h);  x += 70 + 8;
+   MakeObj(PFX + "LOTDN", OBJ_BUTTON, x, y, 16, h);  x += 16 + 1;
+   MakeObj(PFX + "LOT",   OBJ_EDIT,   x, y, 40, h);  x += 40 + 1;
+   MakeObj(PFX + "LOTUP", OBJ_BUTTON, x, y, 16, h);
+   const string small[3] = { "BTN", "BTNB", "BTNM" };
+   for(int b = 0; b < 3; b++) ObjectSetInteger(0, PFX + small[b], OBJPROP_FONTSIZE, 7);
    const string steps[2] = { "LOTDN", "LOTUP" };
    for(int b = 0; b < 2; b++)
      {
       const string nm = PFX + steps[b];
       ObjectSetString(0, nm, OBJPROP_TEXT, b == 0 ? "-" : "+");
-      ObjectSetInteger(0, nm, OBJPROP_FONTSIZE, 11);
+      ObjectSetInteger(0, nm, OBJPROP_FONTSIZE, 9);
       ObjectSetInteger(0, nm, OBJPROP_COLOR, clrWhite);
       ObjectSetInteger(0, nm, OBJPROP_BGCOLOR, C'45,45,45');
       ObjectSetInteger(0, nm, OBJPROP_BORDER_COLOR, C'80,80,80');
       ObjectSetString(0, nm, OBJPROP_TOOLTIP, b == 0 ? "Bajar lote 0.01" : "Subir lote 0.01");
      }
+   ObjectSetInteger(0, PFX + "LOT", OBJPROP_FONTSIZE, 8);
    ObjectSetInteger(0, PFX + "LOT", OBJPROP_ALIGN, ALIGN_CENTER);
    ObjectSetInteger(0, PFX + "LOT", OBJPROP_COLOR, clrWhite);
    ObjectSetInteger(0, PFX + "LOT", OBJPROP_BGCOLOR, C'20,20,20');
    ObjectSetInteger(0, PFX + "LOT", OBJPROP_BORDER_COLOR, C'80,80,80');
-   MakeObj(PFX + "BTNB", OBJ_BUTTON, m, m + 2 * h + 4, 160, h);
-   MakeObj(PFX + "BTNM", OBJ_BUTTON, m + 168, m + 2 * h + 4, 148, h);
-   MakeObj(PFX + "INFO", OBJ_LABEL, m, m + 2 * h + 10, 0, 0);
-   ObjectSetInteger(0, PFX + "INFO", OBJPROP_ANCHOR, ANCHOR_LEFT_LOWER);
-   ObjectSetInteger(0, PFX + "INFO", OBJPROP_COLOR, clrSilver);
-   MakeObj(PFX + "STATS", OBJ_LABEL, m, m + 2 * h + 26, 0, 0);
-   ObjectSetInteger(0, PFX + "STATS", OBJPROP_ANCHOR, ANCHOR_LEFT_LOWER);
-   ObjectSetInteger(0, PFX + "STATS", OBJPROP_COLOR, C'150,150,150');
+   ObjectSetString(0, PFX + "LOT", OBJPROP_TOOLTIP, "Lote");
+   // Historial y última señal: letra chica, arriba a la izquierda.
+   const string texts[2] = { "STATS", "INFO" };
+   for(int b = 0; b < 2; b++)
+     {
+      const string nm = PFX + texts[b];
+      MakeObj(nm, OBJ_LABEL, m, 20 + b * 11, 0, 0);
+      ObjectSetInteger(0, nm, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, nm, OBJPROP_ANCHOR, ANCHOR_LEFT_UPPER);
+      ObjectSetInteger(0, nm, OBJPROP_FONTSIZE, 6);
+      ObjectSetInteger(0, nm, OBJPROP_COLOR, b == 0 ? C'150,150,150' : clrSilver);
+     }
+   ObjectDelete(0, PFX + "LOTLBL");
    UpdatePanel();
   }
 
@@ -732,19 +743,19 @@ int CountPositions(const int side)
 void UpdatePanel()
   {
    const string btn = PFX + "BTN";
-   ObjectSetString(0, btn, OBJPROP_TEXT, g_on ? "OPERACIÓN: ON" : "OPERACIÓN: OFF");
+   ObjectSetString(0, btn, OBJPROP_TEXT, g_on ? "OPERACIÓN ON" : "OPERACIÓN OFF");
    ObjectSetInteger(0, btn, OBJPROP_BGCOLOR, g_on ? C'0,140,70' : C'110,30,30');
    ObjectSetInteger(0, btn, OBJPROP_BORDER_COLOR, g_on ? C'0,230,118' : C'200,60,60');
    ObjectSetInteger(0, btn, OBJPROP_COLOR, clrWhite);
    ObjectSetInteger(0, btn, OBJPROP_STATE, false);
    ObjectSetString(0, PFX + "LOT", OBJPROP_TEXT, DoubleToString(g_lot, LotDigits()));
    const string bb = PFX + "BTNB";
-   ObjectSetString(0, bb, OBJPROP_TEXT, g_media ? "TIPO B: —" : g_typeB ? "TIPO B: ON" : "TIPO B: OFF");
+   ObjectSetString(0, bb, OBJPROP_TEXT, g_media ? "TIPO B —" : g_typeB ? "TIPO B ON" : "TIPO B OFF");
    ObjectSetInteger(0, bb, OBJPROP_BGCOLOR, !g_media && g_typeB ? C'150,95,0' : C'50,50,50');
    ObjectSetInteger(0, bb, OBJPROP_BORDER_COLOR, !g_media && g_typeB ? InpTypeBColor : C'90,90,90');
    ObjectSetInteger(0, bb, OBJPROP_COLOR, g_media ? C'120,120,120' : clrWhite);
    const string bm = PFX + "BTNM";
-   ObjectSetString(0, bm, OBJPROP_TEXT, g_media ? "MODO MEDIA: ON" : "MODO MEDIA: OFF");
+   ObjectSetString(0, bm, OBJPROP_TEXT, g_media ? "MEDIA ON" : "MEDIA OFF");
    ObjectSetInteger(0, bm, OBJPROP_BGCOLOR, g_media ? C'0,95,140' : C'50,50,50');
    ObjectSetInteger(0, bm, OBJPROP_BORDER_COLOR, g_media ? InpMediaColor : C'90,90,90');
    ObjectSetInteger(0, bm, OBJPROP_COLOR, clrWhite);
@@ -939,7 +950,8 @@ void ManageBreakEven()
       const double tp   = PositionGetDouble(POSITION_TP);
       if(sl <= 0) continue;
       const string pc = PositionGetString(POSITION_COMMENT);
-      if(StringFind(pc, "OpenTerminal B") == 0 || StringFind(pc, "OpenTerminal M") == 0) continue;   // objetivo corto: sin breakeven
+      if(StringFind(pc, "OpenTerminal B") == 0) continue;                    // tipo B: objetivo corto, sin breakeven
+      if(StringFind(pc, "OpenTerminal M") == 0 && !InpMediaBE) continue;   // MEDIA: breakeven opcional
       const double risk = buy ? open - sl : sl - open;
       if(risk <= 0) continue;                                  // ya está en breakeven o mejor
       const double price = buy ? bid : ask;                    // precio al que se cerraría
@@ -955,12 +967,16 @@ void ManageBreakEven()
      }
   }
 
-// MEDIA y tipo B: el TP sigue a la media de Bollinger de la última vela cerrada.
-// Si el precio ya está más allá de esa media, se cierra la posición.
+// MEDIA y tipo B: se cierra a mercado apenas el precio toca la media de Bollinger
+// de la vela en curso (la línea que se ve en el gráfico). El TP del bróker queda
+// de respaldo, por si el EA se desconecta: la media de la última vela cerrada,
+// alejada InpMidBackupAtr x ATR a favor, y se mueve una vez por vela.
 void ManageMidTP()
   {
-   if(!InpTrailMid || g_n < 2 || !Valid(g_bbM[g_n - 2])) return;
-   const double mid = NormalizeDouble(g_bbM[g_n - 2], _Digits);
+   if(!InpTrailMid || g_n < 2 || !Valid(g_bbM[g_n - 1]) || !Valid(g_bbM[g_n - 2])) return;
+   const double live   = g_bbM[g_n - 1];
+   const double closed = g_bbM[g_n - 2];
+   const double atr    = Valid(g_atr[g_n - 2]) ? g_atr[g_n - 2] : 0;
    const double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    const double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
    const double minDist = (MathMax(SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL),
@@ -976,18 +992,21 @@ void ManageMidTP()
       const double tp    = PositionGetDouble(POSITION_TP);
       const double sl    = PositionGetDouble(POSITION_SL);
       const double price = buy ? bid : ask;                    // precio al que se cerraría
-      if(buy ? price >= mid : price <= mid)
+      if(buy ? price >= live : price <= live)
         {
          if(g_trade.PositionClose(t))
-            PrintFormat("OpenTerminal: #%I64u cerrada en la media (%s)", t, DoubleToString(mid, _Digits));
-         else
+            PrintFormat("OpenTerminal: #%I64u cerrada en la media %s (precio %s)", t, DoubleToString(live, _Digits), DoubleToString(price, _Digits));
+         else if(g_trade.ResultRetcode() != TRADE_RETCODE_POSITION_CLOSED)
             PrintFormat("OpenTerminal: no se pudo cerrar #%I64u en la media: %d %s", t, g_trade.ResultRetcode(), g_trade.ResultRetcodeDescription());
          continue;
         }
-      if(MathAbs(tp - mid) < _Point / 2) continue;
-      if(buy ? mid - price < minDist : price - mid < minDist) continue;
-      if(g_trade.PositionModify(t, sl, mid))
-         PrintFormat("OpenTerminal: #%I64u TP a la media %s", t, DoubleToString(mid, _Digits));
+      // Abierta en la vela en curso: conserva el TP de la entrada hasta que esta vela cierre.
+      if((datetime)PositionGetInteger(POSITION_TIME) >= g_rates[g_n - 1].time) continue;
+      const double backup = NormalizeDouble(buy ? closed + InpMidBackupAtr * atr : closed - InpMidBackupAtr * atr, _Digits);
+      if(MathAbs(tp - backup) < _Point / 2) continue;
+      if(buy ? backup - price < minDist : price - backup < minDist) continue;
+      if(g_trade.PositionModify(t, sl, backup))
+         PrintFormat("OpenTerminal: #%I64u TP de respaldo %s (media %s)", t, DoubleToString(backup, _Digits), DoubleToString(closed, _Digits));
      }
   }
 
@@ -1100,9 +1119,12 @@ void Evaluate()
    DrawArrows();
    ManageMidTP();
    const datetime cur = g_rates[g_n - 1].time;
-   if(InpTradeOpenBar)
+   // En modo MEDIA se entra apenas aparece la señal en la vela abierta; si recién
+   // aparece en el último tick, se toma al cerrar (g_handled evita repetir).
+   const bool openBar = InpTradeOpenBar || (g_media && InpMediaOpenBar);
+   if(openBar)
       CheckBar(g_n - 1);                // la señal puede aparecer y desaparecer dentro de la vela
-   else if(cur != g_lastBar)
+   if(cur != g_lastBar && (!openBar || g_media))
       CheckBar(g_n - 2);                // vela recién cerrada: señal definitiva
    g_lastBar = cur;
   }
