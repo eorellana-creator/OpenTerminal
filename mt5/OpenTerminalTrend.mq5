@@ -6,7 +6,9 @@
 //|   - Donchian 20/10: entra cuando el cierre rompe el máximo/mínimo |
 //|     de los 20 cierres anteriores; sale cuando el cierre rompe el  |
 //|     mínimo/máximo de los 10 anteriores.                           |
-//|   - Stop inicial 2 x ATR(14) de la vela de la señal. Sin TP.      |
+//|   - Stop inicial 2 x ATR(14) de la vela de la señal.             |
+//|   - TP a R x el stop inicial (InpRR; 0 = sin TP, solo la salida). |
+//|   - Breakeven: SL a la entrada al llegar a 1R de beneficio.       |
 //|   - Todo se decide al cierre de la vela; una posición a la vez.   |
 //| Pensado para M5: TrendX 1200 y SwitchX 1800 -> EMA;               |
 //|                  BreakX 1800 -> Donchian.                         |
@@ -32,6 +34,10 @@ input int             InpDonEntry   = 20;            // Donchian: cierres para l
 input int             InpDonExit    = 10;            // Donchian: cierres para la salida
 input int             InpAtrPeriod  = 14;            // Periodo ATR
 input double          InpStopAtr    = 2.0;           // Stop inicial (x ATR)
+input double          InpRR         = 3.0;           // TP: beneficio por cada 1 de riesgo (0 = sin TP, sale solo por la señal contraria)
+input bool            InpBreakEven  = true;          // Mover el SL a la entrada
+input double          InpBETriggerR = 1.0;           // Al llegar a ... R de beneficio (1R = el stop inicial)
+input int             InpBEOffsetPts= 0;             // Puntos a asegurar más allá de la entrada (cubre spread/comisión)
 input double          InpRiskPct    = 0.5;           // Riesgo por operación (% del balance; 0 = usar lote fijo)
 input double          InpLot        = 0.01;          // Lote fijo (si el riesgo es 0)
 input bool            InpReverse    = false;         // Al salir por señal contraria, abrir la contraria en la misma vela
@@ -49,6 +55,7 @@ datetime g_lastBar = 0;
 bool     g_on;
 string   g_gvOn;
 string   g_lastMsg = "Sin señales todavía";
+datetime g_tpFailBar = 0;   // vela en que falló poner el TP: no se reintenta hasta la siguiente
 
 //---------------------------------------------------------------- utilidades
 
@@ -143,8 +150,9 @@ void Open(const int side, const double atr)
    if(MathAbs(px - sl) < minDist) sl = buy ? px - minDist : px + minDist;
    sl = NormalizeDouble(sl, _Digits);
    const double lot = LotFor(buy, px, sl);
+   const double tp  = InpRR > 0 ? NormalizeDouble(buy ? px + MathAbs(px - sl) * InpRR : px - MathAbs(px - sl) * InpRR, _Digits) : 0;
    const string cmt = "OTT " + StratName();
-   const bool ok = buy ? g_trade.Buy(lot, _Symbol, 0, sl, 0, cmt) : g_trade.Sell(lot, _Symbol, 0, sl, 0, cmt);
+   const bool ok = buy ? g_trade.Buy(lot, _Symbol, 0, sl, tp, cmt) : g_trade.Sell(lot, _Symbol, 0, sl, tp, cmt);
    if(!ok)
      {
       PrintFormat("OpenTerminalTrend: orden %s %.2f falló: %d %s", buy ? "BUY" : "SELL", lot,
@@ -152,9 +160,87 @@ void Open(const int side, const double atr)
       return;
      }
    g_lastMsg = TimeToString(TimeCurrent(), TIME_MINUTES) + (buy ? " COMPRA " : " VENTA ") + DoubleToString(lot, 2) +
-               " SL " + DoubleToString(sl, _Digits);
-   PrintFormat("OpenTerminalTrend: %s %.2f a %s, SL %s (%.1f x ATR)", buy ? "BUY" : "SELL", lot,
-               DoubleToString(px, _Digits), DoubleToString(sl, _Digits), InpStopAtr);
+               " SL " + DoubleToString(sl, _Digits) + (tp > 0 ? " TP " + DoubleToString(tp, _Digits) : "");
+   PrintFormat("OpenTerminalTrend: %s %.2f a %s, SL %s (%.1f x ATR), TP %s", buy ? "BUY" : "SELL", lot,
+               DoubleToString(px, _Digits), DoubleToString(sl, _Digits), InpStopAtr,
+               tp > 0 ? DoubleToString(tp, _Digits) + " (1:" + DoubleToString(InpRR, 1) + ")" : "ninguno");
+  }
+
+// Riesgo inicial de la posición: distancia al SL de la orden que la abrió (sigue
+// valiendo aunque el SL ya se haya movido a breakeven). 0 si no se encuentra.
+double InitialRisk(const ulong posTicket, const bool buy, const double open)
+  {
+   if(!PositionSelectByTicket(posTicket)) return 0;
+   const ulong ord = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+   double sl0 = 0;
+   if(HistoryOrderSelect(ord)) sl0 = HistoryOrderGetDouble(ord, ORDER_SL);
+   else if(HistorySelectByPosition(ord) && HistoryOrdersTotal() > 0)
+      sl0 = HistoryOrderGetDouble(HistoryOrderGetTicket(0), ORDER_SL);
+   PositionSelectByTicket(posTicket);                    // las consultas al historial no cambian la posición, pero por si acaso
+   if(sl0 <= 0) sl0 = PositionGetDouble(POSITION_SL);    // sin historial: el SL actual, si sigue en contra
+   const double r = buy ? open - sl0 : sl0 - open;
+   return r > 0 ? r : 0;
+  }
+
+// Pone el TP 1:R a una posición propia que no lo tiene (abierta antes de existir el TP,
+// o si el bróker lo rechazó). Si el precio ya pasó ese nivel, no la toca: sigue la salida por señal.
+void EnsureTP()
+  {
+   if(InpRR <= 0) return;
+   ulong t;
+   const int pos = MyPosition(t);
+   if(pos == 0 || !PositionSelectByTicket(t) || PositionGetDouble(POSITION_TP) > 0) return;
+   if(g_tpFailBar == iTime(_Symbol, InpTF, 0)) return;
+   const bool   buy  = pos > 0;
+   const double open = PositionGetDouble(POSITION_PRICE_OPEN);
+   const double risk = InitialRisk(t, buy, open);
+   if(risk <= 0 || !PositionSelectByTicket(t)) return;
+   const double sl    = PositionGetDouble(POSITION_SL);
+   const double tp    = NormalizeDouble(buy ? open + risk * InpRR : open - risk * InpRR, _Digits);
+   const double price = buy ? SymbolInfoDouble(_Symbol, SYMBOL_BID) : SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   const double minDist = (MathMax(SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL),
+                                   SymbolInfoInteger(_Symbol, SYMBOL_TRADE_FREEZE_LEVEL)) + 1) * _Point;
+   if(buy ? tp - price < minDist : price - tp < minDist) return;
+   if(g_trade.PositionModify(t, sl, tp))
+      PrintFormat("OpenTerminalTrend: #%I64u TP %s (1:%.1f del riesgo inicial %s)", t, DoubleToString(tp, _Digits), InpRR, DoubleToString(risk, _Digits));
+   else
+     {
+      g_tpFailBar = iTime(_Symbol, InpTF, 0);
+      PrintFormat("OpenTerminalTrend: no se pudo poner TP a #%I64u: %d %s", t, g_trade.ResultRetcode(), g_trade.ResultRetcodeDescription());
+     }
+  }
+
+// Breakeven: cuando el precio avanza InpBETriggerR veces el riesgo inicial, el SL pasa a la entrada.
+// El riesgo inicial es la distancia entrada-SL mientras el SL sigue en contra; una vez movido
+// (SL en la entrada o mejor) la posición ya no se toca.
+void ManageBreakEven()
+  {
+   if(!InpBreakEven || InpBETriggerR <= 0) return;
+   ulong t;
+   const int pos = MyPosition(t);
+   if(pos == 0 || !PositionSelectByTicket(t)) return;
+   const bool   buy  = pos > 0;
+   const double open = PositionGetDouble(POSITION_PRICE_OPEN);
+   const double sl   = PositionGetDouble(POSITION_SL);
+   const double tp   = PositionGetDouble(POSITION_TP);
+   if(sl <= 0) return;
+   const double risk = buy ? open - sl : sl - open;
+   if(risk <= 0) return;                                     // ya está en breakeven o mejor
+   const double price = buy ? SymbolInfoDouble(_Symbol, SYMBOL_BID) : SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   const double gain  = buy ? price - open : open - price;
+   if(gain < risk * InpBETriggerR) return;
+   const double newSL = NormalizeDouble(buy ? open + InpBEOffsetPts * _Point : open - InpBEOffsetPts * _Point, _Digits);
+   // El bróker exige una distancia mínima entre el precio y el SL.
+   const double minDist = (MathMax(SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL),
+                                   SymbolInfoInteger(_Symbol, SYMBOL_TRADE_FREEZE_LEVEL)) + 1) * _Point;
+   if(buy ? price - newSL < minDist : newSL - price < minDist) return;
+   if(g_trade.PositionModify(t, newSL, tp))
+     {
+      g_lastMsg = TimeToString(TimeCurrent(), TIME_MINUTES) + " SL a breakeven " + DoubleToString(newSL, _Digits);
+      PrintFormat("OpenTerminalTrend: #%I64u a breakeven (SL %s)", t, DoubleToString(newSL, _Digits));
+     }
+   else
+      PrintFormat("OpenTerminalTrend: no se pudo mover #%I64u a breakeven: %d %s", t, g_trade.ResultRetcode(), g_trade.ResultRetcodeDescription());
   }
 
 // Señal en la vela cerrada (desplazamiento 1): entrada (+1/-1/0) y si hay que salir de largos / cortos.
@@ -275,8 +361,9 @@ void UpdatePanel()
    ulong t; const int pos = MyPosition(t);
    const double spr = (SymbolInfoDouble(_Symbol, SYMBOL_ASK) - SymbolInfoDouble(_Symbol, SYMBOL_BID));
    const double atr = Buf(g_hAtr, 1);
-   ObjectSetString(0, PFX + "L1", OBJPROP_TEXT, StringFormat("%s  %s  |  riesgo %s  |  posición: %s", StratName(), EnumToString(InpTF),
+   ObjectSetString(0, PFX + "L1", OBJPROP_TEXT, StringFormat("%s  %s  |  riesgo %s  |  TP %s  |  posición: %s", StratName(), EnumToString(InpTF),
                    InpRiskPct > 0 ? DoubleToString(InpRiskPct, 2) + "%" : "lote " + DoubleToString(InpLot, 2),
+                   InpRR > 0 ? "1:" + DoubleToString(InpRR, 1) : "no",
                    pos > 0 ? "COMPRA" : pos < 0 ? "VENTA" : "ninguna"));
    ObjectSetString(0, PFX + "L2", OBJPROP_TEXT, StringFormat("Historial: %d ops, %d ganadoras (%.0f%%), resultado %.2f  |  spread/stop: %s",
                    n, wins, n > 0 ? 100.0 * wins / n : 0.0, pnl,
@@ -330,6 +417,8 @@ void OnDeinit(const int reason)
 
 void OnTick()
   {
+   EnsureTP();
+   ManageBreakEven();
    const datetime cur = iTime(_Symbol, InpTF, 0);
    if(cur == 0 || cur == g_lastBar) return;
    g_lastBar = cur;
