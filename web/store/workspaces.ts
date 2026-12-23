@@ -20,14 +20,18 @@ type WorkspacesState = {
   removeWtChart: (id: string) => void;
   setWtSymbol: (id: string, symbol: string) => void;
   setWtLayout: (layout: LayoutItem[]) => void;
+  /** Gives every chart in the focused chart's row the same width, filling the row. */
+  equalizeWtRow: () => void;
   resetWt: () => void;
 };
 
 const DEFAULT_SYMBOL = "GainX-400";
-const CHART_SIZE = { w: 6, h: 14 };
+/** Grid columns of the Weltrade board: 60 splits evenly into 2, 3, 4, 5, 6, 10 or 12 charts per row. */
+export const WT_COLS = 60;
+const CHART_SIZE = { w: WT_COLS / 2, h: 14 };
 const DEFAULT_WT = {
   wtCharts: [{ id: "wt-1", type: "chart", symbol: DEFAULT_SYMBOL, linked: false }] as WidgetInstance[],
-  wtLayout: [{ i: "wt-1", x: 0, y: 0, w: 12, h: 18 }] as LayoutItem[],
+  wtLayout: [{ i: "wt-1", x: 0, y: 0, w: WT_COLS, h: 18 }] as LayoutItem[],
   wtFocused: "wt-1" as string | null,
 };
 
@@ -38,7 +42,7 @@ function nextSlot(layout: LayoutItem[]): { x: number; y: number } {
   const lastRow = layout.filter((l) => l.y + l.h === bottom);
   const used = lastRow.reduce((m, l) => Math.max(m, l.x + l.w), 0);
   const top = Math.min(...lastRow.map((l) => l.y));
-  return used + CHART_SIZE.w <= 12 ? { x: used, y: top } : { x: 0, y: bottom };
+  return used + CHART_SIZE.w <= WT_COLS ? { x: used, y: top } : { x: 0, y: bottom };
 }
 
 export const useWorkspaces = create<WorkspacesState>()(
@@ -70,8 +74,37 @@ export const useWorkspaces = create<WorkspacesState>()(
       setWtSymbol: (id, symbol) =>
         set((s) => ({ wtCharts: s.wtCharts.map((w) => (w.id === id ? { ...w, symbol } : w)) })),
       setWtLayout: (wtLayout) => set({ wtLayout }),
+      equalizeWtRow: () =>
+        set((s) => {
+          const f = s.wtLayout.find((l) => l.i === s.wtFocused) ?? s.wtLayout[0];
+          if (!f) return {};
+          // the row: every chart crossing the focused chart's top edge
+          const row = s.wtLayout.filter((l) => l.y <= f.y && f.y < l.y + l.h).sort((a, b) => a.x - b.x);
+          const base = Math.floor(WT_COLS / row.length);
+          let extra = WT_COLS - base * row.length;
+          let x = 0;
+          const next = new Map<string, LayoutItem>();
+          for (const l of row) {
+            const w = base + (extra-- > 0 ? 1 : 0);
+            next.set(l.i, { ...l, x, y: f.y, w });
+            x += w;
+          }
+          return { wtLayout: s.wtLayout.map((l) => next.get(l.i) ?? l) };
+        }),
       resetWt: () => set(DEFAULT_WT),
     }),
-    { name: "openterminal-workspaces", version: 1 }
+    {
+      name: "openterminal-workspaces",
+      version: 2,
+      migrate: (persisted, version) => {
+        const st = persisted as WorkspacesState;
+        // v1 used a 12-column board: scale positions and widths to WT_COLS
+        if (version < 2 && Array.isArray(st?.wtLayout)) {
+          const k = WT_COLS / 12;
+          st.wtLayout = st.wtLayout.map((l) => ({ ...l, x: l.x * k, w: l.w * k }));
+        }
+        return st;
+      },
+    }
   )
 );

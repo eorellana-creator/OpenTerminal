@@ -6,7 +6,7 @@ import GridLayout, { WidthProvider } from "react-grid-layout";
 import "react-grid-layout/css/styles.css";
 import "react-resizable/css/styles.css";
 import { apiGet } from "../lib/api";
-import { useWorkspaces } from "../store/workspaces";
+import { useWorkspaces, WT_COLS } from "../store/workspaces";
 import ChartWidget from "./widgets/ChartWidget";
 import WidgetErrorBoundary from "./WidgetErrorBoundary";
 import { useWeltradeSymbols } from "./WeltradeSidebar";
@@ -87,7 +87,7 @@ export default function WeltradeWorkspace() {
       <Grid
         className="layout"
         layout={layout}
-        cols={12}
+        cols={WT_COLS}
         rowHeight={30}
         margin={[4, 4]}
         draggableHandle=".panel-title"

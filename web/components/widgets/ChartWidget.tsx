@@ -129,6 +129,18 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
       localStorage.setItem(legendKey, h ? "0" : "1");
       return !h;
     });
+  // The rows of timeframe, range and indicator buttons take a lot of height in a narrow
+  // chart; the user can hide them all until the same button is pressed again.
+  const barsKey = `openterminal-toolbar-hidden:${widget.id}`;
+  const [barsHidden, setBarsHidden] = useState(false);
+  useEffect(() => {
+    setBarsHidden(localStorage.getItem(barsKey) === "1");
+  }, [barsKey]);
+  const toggleBars = () =>
+    setBarsHidden((h) => {
+      localStorage.setItem(barsKey, h ? "0" : "1");
+      return !h;
+    });
   const [editing, setEditing] = useState<Editable | null>(null);
   const [sigTip, setSigTip] = useState<SignalTip | null>(null);
   const sigCfg = useSignalSettings(widget.id);
@@ -352,6 +364,7 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
     intraday,
     onOpenSettings: () => setEditing(null),
     extraTools: (
+      <>
       <ChartTemplatesButton
         current={() => ({
           active: [...active], osc, boll, signals: sigCfg,
@@ -367,6 +380,19 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
           setEditing(null);
         }}
       />
+      <button
+        className={`draw-btn ${barsHidden ? "active" : ""}`}
+        title={barsHidden ? "Mostrar los botones de temporalidad e indicadores" : "Ocultar los botones de temporalidad e indicadores"}
+        aria-label={barsHidden ? "Mostrar botones del gráfico" : "Ocultar botones del gráfico"}
+        aria-pressed={barsHidden}
+        onClick={toggleBars}
+      >
+        <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round">
+          <rect x="2.5" y="3" width="13" height="4" rx="0.5" />
+          {barsHidden ? <path d="M6 11l3 3 3-3" /> : <path d="M6 14l3-3 3 3" />}
+        </svg>
+      </button>
+      </>
     ),
   });
   // Zoom/scroll of the last chart built for a symbol+bar size, restored when the
@@ -673,6 +699,7 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
 
   return (
     <div className="flex flex-col h-full">
+      {!barsHidden && (
       <div className="flex gap-1 p-1 flex-wrap shrink-0">
         {TIMEFRAMES.map((tf) => (
           <button
@@ -736,6 +763,7 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
           </button>
         )}
       </div>
+      )}
       {error && <div className="p-2 down">Error: {(error as Error).message}</div>}
       <div className="flex flex-1 min-h-0">
       {drawing.toolbar}

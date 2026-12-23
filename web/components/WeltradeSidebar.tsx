@@ -28,6 +28,7 @@ export default function WeltradeSidebar() {
   const setSymbol = useWorkspaces((s) => s.setWtSymbol);
   const focusedId = useWorkspaces((s) => s.wtFocused);
   const resetWt = useWorkspaces((s) => s.resetWt);
+  const equalizeRow = useWorkspaces((s) => s.equalizeWtRow);
   const [filter, setFilter] = useState("");
 
   const open = useMemo(() => new Set(charts.map((c) => c.symbol)), [charts]);
@@ -61,6 +62,14 @@ export default function WeltradeSidebar() {
         className="mx-1 mb-1 px-1.5 py-1 text-[11px] text-left border border-dashed border-[var(--border)] text-[var(--amber)] hover:border-[var(--amber)] hover:bg-[#1a1a1a]"
       >
         + Añadir gráfico
+      </button>
+      <button
+        onClick={equalizeRow}
+        disabled={charts.length === 0}
+        title="Dar el mismo ancho a todos los gráficos de la fila del gráfico seleccionado"
+        className="mx-1 mb-1 px-1.5 py-1 text-[11px] text-left border border-[var(--border)] text-[var(--amber)] hover:border-[var(--amber)] hover:bg-[#1a1a1a] disabled:opacity-40"
+      >
+        ⇔ Igualar fila
       </button>
       <div className="flex-1 overflow-y-auto min-h-0">
         {error && <div className="down px-2 py-1 text-[11px]">No se pudo cargar la lista</div>}
