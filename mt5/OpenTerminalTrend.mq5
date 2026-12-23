@@ -38,8 +38,7 @@ input double          InpRR         = 3.0;           // TP: beneficio por cada 1
 input bool            InpBreakEven  = true;          // Mover el SL a la entrada
 input double          InpBETriggerR = 1.0;           // Al llegar a ... R de beneficio (1R = el stop inicial)
 input int             InpBEOffsetPts= 0;             // Puntos a asegurar más allá de la entrada (cubre spread/comisión)
-input double          InpRiskPct    = 0.5;           // Riesgo por operación (% del balance; 0 = usar lote fijo)
-input double          InpLot        = 0.01;          // Lote fijo (si el riesgo es 0)
+input double          InpLot        = 0.5;           // Lote inicial (luego se cambia en el panel)
 input bool            InpReverse    = false;         // Al salir por señal contraria, abrir la contraria en la misma vela
 input bool            InpStartOn    = false;         // Operar al cargar (si no hay estado guardado)
 input long            InpMagic      = 0;             // Número mágico (0 = automático)
@@ -54,6 +53,8 @@ int      g_hFast = INVALID_HANDLE, g_hSlow = INVALID_HANDLE, g_hAtr = INVALID_HA
 datetime g_lastBar = 0;
 bool     g_on;
 string   g_gvOn;
+string   g_gvLot;
+double   g_lot = 0.5;       // lote de cada operación (casilla del panel)
 string   g_lastMsg = "Sin señales todavía";
 datetime g_tpFailBar = 0;   // vela en que falló poner el TP: no se reintenta hasta la siguiente
 
@@ -111,19 +112,18 @@ double NormLot(double lot)
    const double mn = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
    const double mx = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
    const double st = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
-   if(st > 0) lot = MathFloor(lot / st + 1e-9) * st;
+   if(st > 0) lot = MathRound(lot / st) * st;
    lot = MathMax(mn, MathMin(mx, lot));
-   return NormalizeDouble(lot, 8);
+   return NormalizeDouble(lot, LotDigits());
   }
 
-double LotFor(const bool buy, const double entry, const double sl)
+int LotDigits()
   {
-   if(InpRiskPct <= 0) return NormLot(InpLot);
-   double loss1 = 0; // pérdida con 1 lote si toca el stop (negativa)
-   if(!OrderCalcProfit(buy ? ORDER_TYPE_BUY : ORDER_TYPE_SELL, _Symbol, 1.0, entry, sl, loss1) || loss1 >= 0)
-      return NormLot(InpLot);
-   const double risk = AccountInfoDouble(ACCOUNT_BALANCE) * InpRiskPct / 100.0;
-   return NormLot(risk / -loss1);
+   const double step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   int d = 0;
+   double s = step;
+   while(d < 8 && MathAbs(s - MathRound(s)) > 1e-9) { s *= 10; d++; }
+   return d;
   }
 
 //---------------------------------------------------------------- operaciones
@@ -149,7 +149,7 @@ void Open(const int side, const double atr)
    const double minDist = (SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) + 2) * _Point;
    if(MathAbs(px - sl) < minDist) sl = buy ? px - minDist : px + minDist;
    sl = NormalizeDouble(sl, _Digits);
-   const double lot = LotFor(buy, px, sl);
+   const double lot = NormLot(g_lot);
    const double tp  = InpRR > 0 ? NormalizeDouble(buy ? px + MathAbs(px - sl) * InpRR : px - MathAbs(px - sl) * InpRR, _Digits) : 0;
    const string cmt = "OTT " + StratName();
    const bool ok = buy ? g_trade.Buy(lot, _Symbol, 0, sl, tp, cmt) : g_trade.Sell(lot, _Symbol, 0, sl, tp, cmt);
@@ -334,6 +334,34 @@ void BuildPanel()
    ObjectSetInteger(0, b, OBJPROP_BORDER_COLOR, C'80,80,80');
    ObjectSetInteger(0, b, OBJPROP_SELECTABLE, false);
    ObjectSetInteger(0, b, OBJPROP_HIDDEN, true);
+   // Lote: [-] [casilla] [+], a la derecha del botón.
+   const string lots[3] = { "LOTDN", "LOT", "LOTUP" };
+   const int    lx[3]   = { 6 + 110 + 8, 6 + 110 + 8 + 17, 6 + 110 + 8 + 17 + 41 };
+   const int    lw[3]   = { 16, 40, 16 };
+   for(int k = 0; k < 3; k++)
+     {
+      const string nm = PFX + lots[k];
+      ObjectCreate(0, nm, k == 1 ? OBJ_EDIT : OBJ_BUTTON, 0, 0, 0);
+      ObjectSetInteger(0, nm, OBJPROP_CORNER, CORNER_LEFT_LOWER);
+      ObjectSetInteger(0, nm, OBJPROP_XDISTANCE, lx[k]);
+      ObjectSetInteger(0, nm, OBJPROP_YDISTANCE, 24);
+      ObjectSetInteger(0, nm, OBJPROP_XSIZE, lw[k]);
+      ObjectSetInteger(0, nm, OBJPROP_YSIZE, 18);
+      ObjectSetInteger(0, nm, OBJPROP_FONTSIZE, k == 1 ? 8 : 9);
+      ObjectSetString(0, nm, OBJPROP_FONT, "Consolas");
+      ObjectSetInteger(0, nm, OBJPROP_COLOR, clrWhite);
+      ObjectSetInteger(0, nm, OBJPROP_BGCOLOR, k == 1 ? C'20,20,20' : C'45,45,45');
+      ObjectSetInteger(0, nm, OBJPROP_BORDER_COLOR, C'80,80,80');
+      ObjectSetInteger(0, nm, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, nm, OBJPROP_HIDDEN, true);
+      ObjectSetInteger(0, nm, OBJPROP_ZORDER, 100);
+     }
+   ObjectSetString(0, PFX + "LOTDN", OBJPROP_TEXT, "-");
+   ObjectSetString(0, PFX + "LOTUP", OBJPROP_TEXT, "+");
+   ObjectSetString(0, PFX + "LOTDN", OBJPROP_TOOLTIP, "Bajar lote 0.01");
+   ObjectSetString(0, PFX + "LOTUP", OBJPROP_TOOLTIP, "Subir lote 0.01");
+   ObjectSetInteger(0, PFX + "LOT", OBJPROP_ALIGN, ALIGN_CENTER);
+   ObjectSetString(0, PFX + "LOT", OBJPROP_TOOLTIP, "Lote de cada operación");
    Label(PFX + "L1", 20);
    Label(PFX + "L2", 32);
    Label(PFX + "L3", 44);
@@ -346,6 +374,7 @@ void UpdatePanel()
    ObjectSetString(0, b, OBJPROP_TEXT, g_on ? "TENDENCIA ON" : "TENDENCIA OFF");
    ObjectSetInteger(0, b, OBJPROP_BGCOLOR, g_on ? C'0,110,60' : C'120,30,30');
    ObjectSetInteger(0, b, OBJPROP_STATE, false);
+   ObjectSetString(0, PFX + "LOT", OBJPROP_TEXT, DoubleToString(g_lot, LotDigits()));
 
    // Historial de esta estrategia en este símbolo
    int n = 0, wins = 0; double pnl = 0;
@@ -361,8 +390,8 @@ void UpdatePanel()
    ulong t; const int pos = MyPosition(t);
    const double spr = (SymbolInfoDouble(_Symbol, SYMBOL_ASK) - SymbolInfoDouble(_Symbol, SYMBOL_BID));
    const double atr = Buf(g_hAtr, 1);
-   ObjectSetString(0, PFX + "L1", OBJPROP_TEXT, StringFormat("%s  %s  |  riesgo %s  |  TP %s  |  posición: %s", StratName(), EnumToString(InpTF),
-                   InpRiskPct > 0 ? DoubleToString(InpRiskPct, 2) + "%" : "lote " + DoubleToString(InpLot, 2),
+   ObjectSetString(0, PFX + "L1", OBJPROP_TEXT, StringFormat("%s  %s  |  lote %s  |  TP %s  |  posición: %s", StratName(), EnumToString(InpTF),
+                   DoubleToString(g_lot, LotDigits()),
                    InpRR > 0 ? "1:" + DoubleToString(InpRR, 1) : "no",
                    pos > 0 ? "COMPRA" : pos < 0 ? "VENTA" : "ninguna"));
    ObjectSetString(0, PFX + "L2", OBJPROP_TEXT, StringFormat("Historial: %d ops, %d ganadoras (%.0f%%), resultado %.2f  |  spread/stop: %s",
@@ -397,6 +426,8 @@ int OnInit()
 
    g_gvOn = "OTT_" + IntegerToString(ChartID()) + "_on";
    g_on = GlobalVariableCheck(g_gvOn) ? GlobalVariableGet(g_gvOn) > 0.5 : InpStartOn;
+   g_gvLot = "OTT_" + IntegerToString(ChartID()) + "_lot";
+   g_lot = NormLot(GlobalVariableCheck(g_gvLot) ? GlobalVariableGet(g_gvLot) : InpLot);
 
    g_lastBar = iTime(_Symbol, InpTF, 0); // no actuar sobre la vela ya cerrada al cargar
    BuildPanel();
@@ -409,7 +440,8 @@ void OnDeinit(const int reason)
   {
    EventKillTimer();
    ObjectsDeleteAll(0, PFX + "BTN");
-   ObjectsDeleteAll(0, PFX + "L");
+   ObjectsDeleteAll(0, PFX + "L");      // L1-L3 y LOT, LOTDN, LOTUP
+   if(reason == REASON_REMOVE) GlobalVariableDel(g_gvLot);
    if(g_hFast != INVALID_HANDLE) IndicatorRelease(g_hFast);
    if(g_hSlow != INVALID_HANDLE) IndicatorRelease(g_hSlow);
    if(g_hAtr  != INVALID_HANDLE) IndicatorRelease(g_hAtr);
@@ -437,5 +469,27 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       PrintFormat("OpenTerminalTrend: %s", g_on ? "ON" : "OFF");
       UpdatePanel();
      }
+   else if(id == CHARTEVENT_OBJECT_CLICK && (sparam == PFX + "LOTUP" || sparam == PFX + "LOTDN"))
+     {
+      // Paso de 0.01 (o el paso mínimo del bróker si es mayor); nunca por debajo del lote mínimo.
+      const double step = MathMax(0.01, SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP));
+      SetLot(g_lot + (sparam == PFX + "LOTUP" ? step : -step));
+      ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
+     }
+   else if(id == CHARTEVENT_OBJECT_ENDEDIT && sparam == PFX + "LOT")
+     {
+      string txt = ObjectGetString(0, PFX + "LOT", OBJPROP_TEXT);
+      StringReplace(txt, ",", ".");
+      const double v = StringToDouble(txt);
+      SetLot(v > 0 ? v : g_lot);
+     }
+  }
+
+void SetLot(const double lot)
+  {
+   g_lot = NormLot(MathMax(lot, 0.0));
+   GlobalVariableSet(g_gvLot, g_lot);
+   PrintFormat("OpenTerminalTrend: lote %s", DoubleToString(g_lot, LotDigits()));
+   UpdatePanel();
   }
 //+------------------------------------------------------------------+
