@@ -764,11 +764,20 @@ export default function ChartWidget({ widget, source = "market" }: { widget: Wid
         )}
       </div>
       )}
-      {error && <div className="p-2 down">Error: {(error as Error).message}</div>}
       <div className="flex flex-1 min-h-0">
       {drawing.toolbar}
       <div className="relative flex-1 min-h-0 min-w-0">
         {drawing.settings}
+        {/* A feed error (e.g. Weltrade's rate limit) is only a red mark over the chart,
+            so the chart keeps its size; the message is in the tooltip. */}
+        {error && (
+          <div
+            className="absolute top-0.5 left-0.5 z-20 w-2.5 h-2.5 rounded-full bg-[var(--down)] shadow-[0_0_4px_var(--down)] cursor-help"
+            title={`Error: ${(error as Error).message}`}
+            role="img"
+            aria-label={`Error: ${(error as Error).message}`}
+          />
+        )}
         {editing === "SIGNALS" && (
           <SignalSettingsPanel widgetId={widget.id} settings={sigCfg} active={active} onClose={() => setEditing(null)} />
         )}
